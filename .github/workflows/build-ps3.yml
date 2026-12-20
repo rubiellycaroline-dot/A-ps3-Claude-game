@@ -7,28 +7,37 @@ on:
 
 permissions:
   contents: read
-  packages: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/ps3dev/ps3dev:latest
+    timeout-minutes: 360
 
     steps:
       - name: Baixar codigo do jogo
         uses: actions/checkout@v4
 
-      - name: Instalar Tiny3D 2.0
+      - name: Construir ambiente PS3
         run: |
-          git clone https://github.com/wargio/tiny3D.git /tmp/tiny3D
-          make -C /tmp/tiny3D/library install
-          make -C /tmp/tiny3D/library/libfont install
+          rm -rf /tmp/ps3dev-docker
+          git clone --depth 1 https://github.com/ps3dev/ps3dev-docker.git /tmp/ps3dev-docker
+          docker build -t ps3dev-docker /tmp/ps3dev-docker
 
       - name: Compilar e gerar PKG
         run: |
-          make
-          make pkg
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/build" \
+            -w /build \
+            ps3dev-docker \
+            bash -lc '
+              set -e
+              rm -rf /tmp/tiny3D
+              git clone --depth 1 https://github.com/wargio/tiny3D.git /tmp/tiny3D
+              make -C /tmp/tiny3D/library install
+              make -C /tmp/tiny3D/library/libfont install
+              make
+              make pkg
+            '
 
       - name: Disponibilizar PKG para download
         uses: actions/upload-artifact@v4

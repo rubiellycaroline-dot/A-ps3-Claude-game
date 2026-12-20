@@ -1,0 +1,33 @@
+name: Compilar PS3 PKG
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ps3dev/ps3dev:latest
+
+    steps:
+      - name: Baixar codigo do jogo
+        uses: actions/checkout@v4
+
+      - name: Instalar Tiny3D 2.0
+        run: |
+          git clone https://github.com/wargio/tiny3D.git /tmp/tiny3D
+          make -C /tmp/tiny3D/library install
+          make -C /tmp/tiny3D/library/libfont install
+
+      - name: Compilar e gerar PKG
+        run: |
+          make
+          make pkg
+
+      - name: Disponibilizar PKG para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: noite-morta-ps3-pkg
+          path: "*.pkg"

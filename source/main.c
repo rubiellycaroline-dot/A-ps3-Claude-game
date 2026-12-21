@@ -41,7 +41,7 @@
 /*     Se a imagem sair espelhada/invertida/zoom estranho, mexa AQUI.        */
 /* ------------------------------------------------------------------------ */
 #define T3D_BASE_FOV_DEG   90.0f  /* FOV vertical assumido do tiny3d_Project3D() */
-#define T3D_EYE_Z_SIGN     1.0f   /*  1: camera olha p/ -Z (estilo OpenGL); -1: olha p/ +Z */
+#define T3D_EYE_Z_SIGN    -1.0f   /* Tiny3D projeta em +Z; inverte a camera -Z do jogo */
 #define T3D_ROT_SIGN       1.0f   /* sinal dos angulos de MatrixRotationX/Y/Z               */
 #define T3D_MUL_AB_FIRST   1      /* 1: MatrixMultiply(a,b) aplica 'a' primeiro (vetor-linha) */
 
@@ -1907,6 +1907,8 @@ static void render_frame(void)
                      TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
     g_vtx = 0;
     tiny3d_Project3D();
+    MATRIX projection = MatrixProjPerspective(T3D_BASE_FOV_DEG, SCR_W / SCR_H, 0.1f, 250.0f);
+    tiny3d_SetProjectionMatrix(&projection);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_world(view);

@@ -41,7 +41,7 @@
 /*     Se a imagem sair espelhada/invertida/zoom estranho, mexa AQUI.        */
 /* ------------------------------------------------------------------------ */
 #define T3D_BASE_FOV_DEG   90.0f  /* FOV vertical assumido do tiny3d_Project3D() */
-#define T3D_EYE_Z_SIGN    -1.0f   /* Tiny3D projeta em +Z; inverte a camera -Z do jogo */
+#define T3D_EYE_Z_SIGN    -1.0f   /*  1: camera olha p/ -Z (estilo OpenGL); -1: olha p/ +Z */
 #define T3D_ROT_SIGN       1.0f   /* sinal dos angulos de MatrixRotationX/Y/Z               */
 #define T3D_MUL_AB_FIRST   1      /* 1: MatrixMultiply(a,b) aplica 'a' primeiro (vetor-linha) */
 
@@ -431,7 +431,7 @@ static void gl_limb(const Xf *x, V3 a, V3 b, float w, float d, V3 base)
 }
 
 /* ------------------------------------------------------------------------ */
-/*  4b. VIBRACAO (ioPadSetActDirect)                                        */
+/*  4b. VIBRACAO (ioPadSetActuator)                                         */
 /*      motor pequeno = liga/desliga, motor grande = 0..255.                */
 /*      rumble(pequeno_on, forca_grande, duracao_s): pedidos simultaneos    */
 /*      se combinam (vale a maior forca e a maior duracao).                 */
@@ -454,10 +454,7 @@ static void rumble_apply(void)
     int s = g_rum.st > 0.0f ? 1 : 0;
     int l = g_rum.lt > 0.0f ? g_rum.lv : 0;
     if (s != g_rum_ls || l != g_rum_ll) {
-        padActParam act = {0};
-        act.small_motor = (u8)s;
-        act.large_motor = (u8)l;
-        ioPadSetActDirect((u32)g_pad_port, &act);
+        ioPadSetActuator(g_pad_port, (unsigned char)s, (unsigned char)l);
         g_rum_ls = s; g_rum_ll = l;
     }
 }
@@ -1907,8 +1904,10 @@ static void render_frame(void)
                      TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
     g_vtx = 0;
     tiny3d_Project3D();
-    MATRIX projection = MatrixProjPerspective(T3D_BASE_FOV_DEG, SCR_W / SCR_H, 0.1f, 250.0f);
-    tiny3d_SetProjectionMatrix(&projection);
+    /* tiny3d_Clear() deixa a projecao como identidade: definir a perspectiva a cada quadro.
+       near = 1/540 faz o FOV vertical valer T3D_BASE_FOV_DEG (meia tela = 540 unidades). */
+    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, 1.0f, 1.0f / 540.0f, 300.0f);
+    tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_world(view);

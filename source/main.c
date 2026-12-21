@@ -7,7 +7,7 @@
  *    procedural (caixas e cilindros com sombreamento por face na cor dos
  *    vertices) + fonte bitmap 8x8 embutida para o libfont.
  *  - Controles DualShock 3:
- *      Analogico ESQ  mover (empurrao total = correr, L3 tambem corre)
+ *      Analogico ESQ / direcional  mover (empurrao total = correr, L3 tambem corre)
  *      Analogico DIR  olhar (yaw/pitch)
  *      R2  atirar      L2  mirar (zoom)       L1  liga/desliga lanterna (R1 nao faz nada)
  *      QUADRADO recarregar   TRIANGULO trocar arma   CIRCULO comprar (abrigo)
@@ -1135,6 +1135,10 @@ static void pad_poll(Input *in)
         in->sprint = pdata.BTN_L3 != 0;
         in->lx = stick_axis(pdata.ANA_L_H);
         in->ly = -stick_axis(pdata.ANA_L_V);
+        if (fabsf(in->lx) < 0.01f)
+            in->lx = pdata.BTN_LEFT ? -1.0f : (pdata.BTN_RIGHT ? 1.0f : 0.0f);
+        if (fabsf(in->ly) < 0.01f)
+            in->ly = pdata.BTN_UP ? 1.0f : (pdata.BTN_DOWN ? -1.0f : 0.0f);
         in->rx = look_curve(stick_axis(pdata.ANA_R_H));
         in->ry = look_curve(-stick_axis(pdata.ANA_R_V));
         break;

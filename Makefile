@@ -6,6 +6,7 @@ endif
 
 include $(PSL1GHT)/ppu_rules
 
+export LD := $(PREFIX)gcc
 TARGET      := noite_morta
 BUILD       := build
 SOURCES     := source

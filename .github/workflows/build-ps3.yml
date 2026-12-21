@@ -7,24 +7,36 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: ps3dev/ps3dev:latest
-      options: --user root
 
     steps:
       - name: Checkout do repositorio
         uses: actions/checkout@v4
 
-      - name: Compilar e instalar Tiny3D e libfont
+      - name: Construir ambiente PS3
         run: |
-          git config --global --add safe.directory '*'
-          rm -rf /tmp/tiny3D
-          git clone --depth 1 https://github.com/cloned67/tiny3d.git /tmp/tiny3D
-          make -C /tmp/tiny3D/lib install
-          make -C /tmp/tiny3D/libfont install
+          rm -rf /tmp/ps3dev-docker
+          git clone --depth 1 https://github.com/ps3dev/ps3dev-docker.git /tmp/ps3dev-docker
+          sed -i 's/apt-get -y install /apt-get -y install cmake /' /tmp/ps3dev-docker/Dockerfile
+          sed -i 's|./toolchain.sh &&|./toolchain.sh 1 2 3 4 5 6 7 8 \&\&|' /tmp/ps3dev-docker/Dockerfile
+          grep -q 'apt-get -y install cmake ' /tmp/ps3dev-docker/Dockerfile
+          grep -q './toolchain.sh 1 2 3 4 5 6 7 8' /tmp/ps3dev-docker/Dockerfile
+          docker build -t ps3dev-docker /tmp/ps3dev-docker
 
-      - name: Compilar jogo e gerar PKG
-        run: make pkg
+      - name: Compilar e instalar Tiny3D, gerar PKG
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            ps3dev-docker \
+            bash -lc '
+              set -e
+              rm -rf /tmp/tiny3D
+              git clone --depth 1 https://github.com/wargio/tiny3D.git /tmp/tiny3D
+              mkdir -p "$PS3DEV/portlibs/ppu/include" "$PS3DEV/portlibs/ppu/lib"
+              make -C /tmp/tiny3D/lib install
+              make -C /tmp/tiny3D/libfont install
+              make pkg
+            '
 
       - name: Upload do arquivo PKG
         uses: actions/upload-artifact@v4

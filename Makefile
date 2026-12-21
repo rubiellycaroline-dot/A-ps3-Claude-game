@@ -1,58 +1,61 @@
-.SUFFIXES:
+TITLE      := Noite Morta
+APPID      := NMORTA001
+CONTENTID  := UP0001-$(APPID)_00-0000000000000000
+PKGFILES   := release
 
-ifeq ($(strip $(PSL1GHT)),)
-$(error "Por favor, configure PSL1GHT no seu ambiente.")
-endif
+TARGET     := noite_morta
+BUILD      := build
+SOURCES    := source
+INCLUDES   := include
 
 include $(PSL1GHT)/ppu_rules
 
 export LD := $(PREFIX)gcc
-TARGET      := noite_morta
-BUILD       := build
-SOURCES     := source
-INCLUDES    := include
+LIBS       := -lfont3d -ltiny3d -lrsx -lsimdmath -lgcm_sys -lio -lsysutil -lrt -llv2 -lm
+CFLAGS     = -g -O2 -Wall -std=c11 -mcpu=cell $(MACHDEP) $(INCLUDE)
+LDFLAGS    = $(MACHDEP) -Wl,-Map,$(notdir $@).map
 
-TITLE       := Noite Morta
-APPID       := NMORTA001
-CONTENTID   := UP0001-$(APPID)_00-0000000000000000
-PKGFILES    := release
+ROOT       ?= $(CURDIR)
+export ROOT
 
-CFLAGS      := -O2 -Wall -std=c11 $(MACHDEP) $(INCLUDE)
-LDFLAGS     := $(MACHDEP) -Wl,-Map,$(notdir $@).map
-LIBS        := -ltiny3d -lfont -lsimdmath -lgcm_sys -lio -lsysutil -lrt -llv2 -lm
+ifneq ($(CURDIR),$(ROOT)/$(BUILD))
 
 export OUTPUT   := $(CURDIR)/$(TARGET)
 export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR  := $(CURDIR)/$(BUILD)
+export BUILDDIR := $(CURDIR)/$(BUILD)
 
-CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-export OFILES   := $(CFILES:.c=.o)
+CFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+CPPFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+SFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
 
-export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
-                   -I$(PORTLIBS)/include -I$(PSL1GHT)/ppu/include
-export LIBPATHS := -L$(PORTLIBS)/lib -L$(PSL1GHT)/ppu/lib
+export OFILES := $(CPPFILES:.cpp=.o) \
+                 $(CFILES:.c=.o) \
+                 $(SFILES:.S=.o)
 
-.PHONY: $(BUILD) pkg clean all
+export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+                  $(LIBPSL1GHT_INC) \
+                  -I$(CURDIR)/$(BUILD) \
+                  -I$(PORTLIBS)/include
+export LIBPATHS := $(LIBPSL1GHT_LIB) -L$(PORTLIBS)/lib
 
-all: $(BUILD)
+.PHONY: $(BUILD) clean pkg
 
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
-	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
-
-pkg: all
-	@mkdir -p $(PKGFILES)/USRDIR
-	@cp $(TARGET).self $(PKGFILES)/USRDIR/EBOOT.BIN
-	@sfo.py -t "$(TITLE)" -i $(APPID) $(PKGFILES)/PARAM.SFO
-	@pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $(OUTPUT).elf
 
 clean:
-	@rm -fr $(BUILD) $(TARGET).elf $(TARGET).self $(PKGFILES) $(TARGET).pkg
+	@rm -rf $(BUILD) $(OUTPUT).elf $(OUTPUT).self $(OUTPUT).fake.self $(OUTPUT).pkg
+
+pkg: $(BUILD) $(OUTPUT).pkg
 
 else
 
 DEPENDS := $(OFILES:.o=.d)
+
 $(OUTPUT).elf: $(OFILES)
+
 -include $(DEPENDS)
 
 endif

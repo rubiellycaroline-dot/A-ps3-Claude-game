@@ -203,6 +203,146 @@ static PLight g_pl[MAX_PL];
 static int g_npl;
 static int g_light_flash = -1;             /* indice da luz do clarao */
 
+
+/* ------------------------------------------------------------------------ */
+/*  AUDIO: mixer em thread (libaudio). Sons = mesmos do Noite Morta HTML,   */
+/*  pre-renderizados em PCM 48 kHz mono 16-bit (sounds.bin, na USRDIR).     */
+/* ------------------------------------------------------------------------ */
+#include <audio/audio.h>
+#include <sys/thread.h>
+#include <unistd.h>
+
+enum { SND_SHOT, SND_HIT, SND_CLICK, SND_HURT, SND_KILL, SND_BUY,
+       SND_GROAN0, SND_GROAN1, SND_GROAN2, SND_GROAN3, SND_DRONE,
+       SND_AK_T, SND_AK_E, SND_SG_SHOT, SND_SG_PB, SND_SG_PF, SND_SG_INS, SND_SG_SHELL, SND_SG_ST,
+       SND_COUNT };
+static const char *SND_NAME[SND_COUNT] = { "shot", "hit", "click", "hurt", "kill", "buy",
+    "groan0", "groan1", "groan2", "groan3", "drone",
+    "ak_t", "ak_e", "sg_shot", "sg_pb", "sg_pf", "sg_ins", "sg_shell", "sg_st" };
+typedef struct { const short *d; int n; } SndBuf;
+static SndBuf g_snd[SND_COUNT];
+static short *g_sndmem;
+#define NVOICE 24
+typedef struct { volatile const short *d; volatile int n, pos; volatile float vol; volatile int loop, tag, on; } Voice;
+static Voice g_voice[NVOICE];
+static volatile int g_audio_run, g_audio_ok;
+static float g_master = 0.8f;
+
+static bool snd_parse(const unsigned char *buf, long sz)
+{
+    if (sz < 8 || memcmp(buf, "NMSN", 4) != 0) return false;
+    unsigned cnt = ((unsigned)buf[4] << 24) | (buf[5] << 16) | (buf[6] << 8) | buf[7];
+    size_t dataoff = 8 + (size_t)cnt * 24;
+    for (unsigned i = 0; i < cnt; i++) {
+        const unsigned char *e = buf + 8 + i * 24;
+        unsigned off = ((unsigned)e[16] << 24) | (e[17] << 16) | (e[18] << 8) | e[19];
+        unsigned len = ((unsigned)e[20] << 24) | (e[21] << 16) | (e[22] << 8) | e[23];
+        for (int k = 0; k < SND_COUNT; k++)
+            if (strncmp((const char *)e, SND_NAME[k], 16) == 0) {
+                g_snd[k].d = (const short *)(buf + dataoff + (size_t)off * 2); g_snd[k].n = (int)len;
+            }
+    }
+    g_sndmem = (short *)(void *)buf;   /* PPC e big-endian: PCM ja nativo */
+    return true;
+}
+
+/* Sons embutidos no codigo (source/sounds_data.h). Se o arquivo nao existir, tenta sounds.bin na USRDIR. */
+#if defined(__has_include)
+#if __has_include("sounds_data.h")
+#include "sounds_data.h"
+#define NM_EMBEDDED_SOUNDS 1
+#endif
+#endif
+
+static void snd_load(const char *dir)
+{
+#ifdef NM_EMBEDDED_SOUNDS
+    (void)dir;
+    snd_parse(NM_SOUNDS, (long)sizeof NM_SOUNDS);
+#else
+    char path[512];
+    snprintf(path, sizeof path, "%ssounds.bin", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return; }
+    fclose(f);
+    if (!snd_parse(buf, sz)) free(buf);
+#endif
+}
+
+static int snd_play(int id, float vol, int loop, int tag)
+{
+    if (!g_audio_ok || id < 0 || id >= SND_COUNT || !g_snd[id].d) return -1;
+    for (int i = 0; i < NVOICE; i++)
+        if (!g_voice[i].on) {
+            Voice *v = &g_voice[i];
+            v->d = g_snd[id].d; v->n = g_snd[id].n; v->pos = 0; v->vol = vol; v->loop = loop; v->tag = tag;
+            v->on = 1;
+            return i;
+        }
+    return -1;
+}
+#define SFX(id, vol) snd_play((id), (vol), 0, 0)
+#define TAG_CLIP 1
+static void snd_stop_tag(int tag)
+{
+    for (int i = 0; i < NVOICE; i++) if (g_voice[i].on && g_voice[i].tag == tag) g_voice[i].on = 0;
+}
+
+static void audio_thread(void *arg)
+{
+    (void)arg;
+    audioPortParam params; audioPortConfig cfg; u32 port;
+    if (audioInit() != 0) { sysThreadExit(0); return; }
+    params.numChannels = AUDIO_PORT_2CH; params.numBlocks = AUDIO_BLOCK_16; params.attrib = 0; params.level = 1;
+    if (audioPortOpen(&params, &port) != 0) { sysThreadExit(0); return; }
+    audioGetPortConfig(port, &cfg);
+    audioPortStart(port);
+    volatile u64 *rd = (volatile u64 *)(u64)cfg.readIndex;
+    float *base = (float *)(u64)cfg.audioDataStart;
+    u32 idx = 1;
+    g_audio_ok = 1;
+    while (g_audio_run) {
+        while (idx != (u32)*rd) {
+            float *out = base + 2 * AUDIO_BLOCK_SAMPLES * idx;
+            for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+                float m = 0;
+                for (int k = 0; k < NVOICE; k++) {
+                    Voice *v = &g_voice[k];
+                    if (!v->on) continue;
+                    m += (float)v->d[v->pos] * (1.0f / 32768.0f) * v->vol;
+                    if (++v->pos >= v->n) { if (v->loop) v->pos = 0; else v->on = 0; }
+                }
+                m *= g_master;
+                if (m > 1) m = 1; else if (m < -1) m = -1;
+                out[i * 2] = m; out[i * 2 + 1] = m;
+            }
+            idx = (idx + 1) % AUDIO_BLOCK_16;
+        }
+        usleep(1500);
+    }
+    audioPortStop(port); audioPortClose(port); audioQuit();
+    sysThreadExit(0);
+}
+
+static void audio_start(const char *argv0)
+{
+    char dir[512] = "/dev_hdd0/game/NMORTA001/USRDIR/";
+    if (argv0 && argv0[0] == '/') {
+        snprintf(dir, sizeof dir, "%s", argv0);
+        char *sl = strrchr(dir, '/');
+        if (sl) sl[1] = 0;
+    }
+    snd_load(dir);
+    if (!g_sndmem) snd_load("./");
+    if (!g_sndmem) return;
+    sys_ppu_thread_t tid;
+    g_audio_run = 1;
+    sysThreadCreate(&tid, audio_thread, NULL, 1000, 64 * 1024, 0, "audio");
+}
+
 static V3 g_cam = { 0, 1.5f, 6 };          /* posicao da camera no mundo */
 static V3 g_fwd = { 0, 0, -1 };            /* direcao da camera */
 static float g_flash;                      /* clarao do tiro (s restantes) */
@@ -668,6 +808,11 @@ static void draw_prop(const Prop *p, MATRIX view)
 /* Tiny3D nao faz clipping no plano near: vertice atras da camera (w<0) estica o poligono
    ("tudo esticado pra baixo"). Entao so emitimos quads inteiros na frente da camera,
    subdividindo os que cruzam o plano (corner colors c00,c01,c11,c10 = (x0,z0),(x0,z1),(x1,z1),(x1,z0)). */
+/* ATENCAO: tiny3d_End() com lote vazio NAO fecha o poligono e todo SetPolygon seguinte falha
+   (tela preta, ate o 2D). Por isso abrimos o lote so quando ha o primeiro vertice. */
+static int g_bo;
+static void batch_open(type_polygon t) { if (!g_bo) { tiny3d_SetPolygon(t); g_bo = 1; } }
+static void batch_close(void) { if (g_bo) { tiny3d_End(); g_bo = 0; } }
 static bool pt_front(float x, float y, float z)
 {
     return vdot(vsub(v3(x, y, z), g_cam), g_fwd) > 0.15f;
@@ -686,6 +831,7 @@ static void gquad(float x0, float x1, float z0, float z1, float y,
         gquad(xm, x1, zm, z1, y, c00, c01, c11, c10, depth - 1);
         return;
     }
+    batch_open(TINY3D_QUADS);
     vtx(x0, y, z1, c01); vtx(x1, y, z1, c11); vtx(x1, y, z0, c10); vtx(x0, y, z0, c00);
     g_vtx += 4;
 }
@@ -706,7 +852,7 @@ static void draw_ground(MATRIX view)
         }
     MATRIX m = view;
     tiny3d_SetMatrixModelView(&m);
-    tiny3d_SetPolygon(TINY3D_QUADS);
+    g_bo = 0;
     for (int i = 0; i < GT; i++)
         for (int j = 0; j < GT; j++) {
             float x0 = -32.0f + i * tile, z0 = -32.0f + j * tile, x1 = x0 + tile, z1 = z0 + tile;
@@ -714,10 +860,9 @@ static void draw_ground(MATRIX view)
             if (!cull_ok(&(Xf){ .vs = false }, mid, tile)) continue;
             gquad(x0, x1, z0, z1, 0.0f, gc[i][j], gc[i][j + 1], gc[i + 1][j + 1], gc[i + 1][j], 3);
         }
-    tiny3d_End();
+    batch_close();
     /* terreno externo, escuro */
     unsigned oc = pack_rgba(vmul(FOG_COL, 0.9f), 1.0f);
-    tiny3d_SetPolygon(TINY3D_QUADS);
     for (int i = -20; i < 20; i++)
         for (int j = -20; j < 20; j++) {
             float x0 = i * 10.0f, z0 = j * 10.0f;
@@ -725,7 +870,7 @@ static void draw_ground(MATRIX view)
             if (!cull_ok(&(Xf){ .vs = false }, v3(x0 + 5, 0, z0 + 5), 8.0f)) continue;
             gquad(x0, x0 + 10, z0, z0 + 10, -0.03f, oc, oc, oc, oc, 3);
         }
-    tiny3d_End();
+    batch_close();
 }
 
 static void draw_sky(float yaw, float pitch, float roll, float zoom)
@@ -733,28 +878,30 @@ static void draw_sky(float yaw, float pitch, float roll, float zoom)
     MATRIX m = build_view(v3(0, 0, 0), yaw, pitch, roll, zoom);     /* so rotacao: o ceu acompanha a camera */
     tiny3d_SetMatrixModelView(&m);
     unsigned sc = pack_rgba(v3(0.80f, 0.85f, 1.0f), 1.0f);
-    tiny3d_SetPolygon(TINY3D_TRIANGLES);
+    g_bo = 0;
     for (int i = 0; i < g_nstars; i++)
     {
         if (vdot(g_stars[i][0], g_fwd) < 0.2f || vdot(g_stars[i][1], g_fwd) < 0.2f || vdot(g_stars[i][2], g_fwd) < 0.2f) continue; /* sem clipping */
+        batch_open(TINY3D_TRIANGLES);
         for (int k = 0; k < 3; k++) vtx(g_stars[i][k].x, g_stars[i][k].y, g_stars[i][k].z, sc);
     }
-    tiny3d_End();
+    batch_close();
     /* lua: disco de 14 lados */
     V3 d = vnorm(v3(-60, 55, 30));
     V3 t1 = vnorm(vcross(d, v3(0, 1, 0))), t2 = vcross(d, t1);
     V3 c = vmul(d, 110.0f);
     unsigned mc = pack_rgba(v3(0.89f, 0.92f, 1.0f), 1.0f);
-    tiny3d_SetPolygon(TINY3D_TRIANGLES);
+    g_bo = 0;
     for (int i = 0; i < 14; i++) {
         float a0 = (float)i / 14 * TAU_F, a1 = (float)(i + 1) / 14 * TAU_F;
         V3 p0 = vadd(c, vadd(vmul(t1, cosf(a0) * 4.6f), vmul(t2, sinf(a0) * 4.6f)));
         V3 p1 = vadd(c, vadd(vmul(t1, cosf(a1) * 4.6f), vmul(t2, sinf(a1) * 4.6f)));
         if (vdot(vcross(vsub(p0, c), vsub(p1, c)), d) > 0) { V3 t = p0; p0 = p1; p1 = t; }
         if (vdot(c, g_fwd) < 1.0f || vdot(p0, g_fwd) < 1.0f || vdot(p1, g_fwd) < 1.0f) continue;
+        batch_open(TINY3D_TRIANGLES);
         vtx(c.x, c.y, c.z, mc); vtx(p0.x, p0.y, p0.z, mc); vtx(p1.x, p1.y, p1.z, mc);
     }
-    tiny3d_End();
+    batch_close();
 }
 
 static void draw_world(MATRIX view)
@@ -891,6 +1038,7 @@ static void player_hurt(float n)
 {
     if (g_dead_flag) return;
     P.hp -= n; P.hurtT = 4.0f; g_hurtV = 1.0f; g_shake = 0.5f;
+    SFX(SND_HURT, 1.0f);
     /* golpe de zumbi: quanto maior o dano, mais forte e mais longa a vibracao */
     rumble(1, (int)(80.0f + n * 6.0f), 0.16f + n * 0.007f);
 }
@@ -909,6 +1057,7 @@ static void zombie_hit(Zombie *z, int part, V3 pt, float scale, bool quiet)
     static const float mult[PT_COUNT] = { 1.0f, HEADSHOT_MULT, 0.55f, 0.55f, 0.55f, 0.55f };
     float d = 36.0f * mult[part] * scale;
     z->hp -= d; z->flinch = 1.0f; g_hitmark = 0.12f;
+    if (!quiet) SFX(SND_HIT, 1.0f);
     fx_burst(pt, quiet ? 3 : (part == PT_HEAD ? 14 : 7), BLOOD, 3.2f, 0.04f);
     if (part != PT_HEAD && part != PT_TORSO) {
         z->ld[part] += d;
@@ -916,6 +1065,7 @@ static void zombie_hit(Zombie *z, int part, V3 pt, float scale, bool quiet)
     }
     if (z->hp <= 0) {
         z->dead = true; z->dieT = 0; g_kills++;
+        SFX(SND_KILL, 1.0f);
         bool hs = part == PT_HEAD;
         P.pts += hs ? 100 : 60;
         if (hs) { z->headGone = true; fx_burst(pt, 28, BLOOD, 5.0f, 0.04f); }
@@ -1193,6 +1343,7 @@ static bool g_ads;
 static float rl = -1, rlD; static bool tac;
 /* escopeta */
 static int sS; static float sT, sU, pT = 9.0f, sgR, sgdn; static bool sLd, sFin, pLk;
+static int g_pk = 3;                           /* estagio dos sons do bombeamento */
 /* pose da arma (espaco da camera) */
 static float gp_x, gp_y, gp_z, gp_rx, gp_ry, gp_rz, gp_po, gp_magoff, gp_hdl;
 static bool gp_magvis = true;
@@ -1209,15 +1360,16 @@ static void do_reload(void)
 {
     if (!(sw < 0.05f) || swT >= 0) return;
     if (W == 0) {
-        if (rl < 0 && g_w[0].mag < 30 && g_w[0].res > 0) { tac = g_w[0].mag > 0; rlD = tac ? 2.6f : 3.4f; rl = 0; }
+        if (rl < 0 && g_w[0].mag < 30 && g_w[0].res > 0) { tac = g_w[0].mag > 0; rlD = tac ? 2.6f : 3.4f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.9f, 0, TAG_CLIP); }
     } else if (sS == 0 && rl < 0 && g_w[1].mag < 6 && g_w[1].res > 0) {
         sS = 1; sT = sU = 0; sLd = sFin = false; rl = 0;
+        snd_stop_tag(TAG_CLIP); snd_play(SND_SG_ST, 0.8f, 0, TAG_CLIP);
     }
 }
 static void do_swap(void)
 {
     if (swT >= 0) return;
-    swT = 1 - W; rl = -1; sS = 0; sLd = sFin = false;
+    swT = 1 - W; rl = -1; sS = 0; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
 }
 static void do_buy(void)
 {
@@ -1225,13 +1377,14 @@ static void do_buy(void)
     bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1];
     if (near && P.pts >= 500 && !full) {
         P.pts -= 500; g_w[0].res = WRES[0]; g_w[1].res = WRES[1];
-        set_msg("MUNI\307\303O COMPRADA", 1.5f);
+        set_msg("MUNI\307\303O COMPRADA", 1.5f); SFX(SND_BUY, 1.0f);
         rumble(0, 60, 0.06f);
     }
 }
 
 static void shoot_ak(void)
 {
+    SFX(SND_SHOT, 1.0f);
     g_w[0].mag--; rec = 1.0f; kick += g_ads ? 0.010f : 0.028f; g_flash = 0.05f;
     g_shake = maxf_(g_shake, 0.12f);
     float sp = (g_ads ? 0.004f : 0.02f) + (mvS > 0.5f ? 0.015f : 0.0f);
@@ -1246,6 +1399,7 @@ static void shoot_ak(void)
 
 static void shoot_sg(void)
 {
+    SFX(SND_SG_SHOT, 1.0f); g_pk = 0;
     g_w[1].mag--; pT = 0; if (g_w[1].mag <= 0) pLk = true;
     sgR = 1.0f; kick += g_ads ? 0.03f : 0.075f; g_flash = 0.09f; g_shake = maxf_(g_shake, 0.4f);
     float sp = (g_ads ? 0.026f : 0.052f) + (mvS > 0.5f ? 0.012f : 0.0f);
@@ -1266,13 +1420,16 @@ static void shoot_sg(void)
 static void shotgun_update(float dt)
 {
     pT += dt; sgR *= maxf_(0.0f, 1.0f - dt * 5.5f);
+    if (g_pk == 0 && pT >= 0.12f) { g_pk = 1; SFX(SND_SG_PB, 0.9f); SFX(SND_SG_SHELL, 0.8f); }
+    if (g_pk == 1 && pT >= 0.32f) { g_pk = 2; if (!pLk) SFX(SND_SG_PF, 0.95f); }
     if (sS == 1) { sT += dt; if (sT >= 0.45f) { sT = 0; sU = 0; sLd = false; sS = 2; } }
     else if (sS == 2) {
         sU += dt / 0.42f;
         if (sU >= 0.5f && !sLd) {
             sLd = true; g_w[1].mag++; g_w[1].res--;
+            snd_play(SND_SG_INS, 0.95f, 0, TAG_CLIP);
             rumble(1, 95, 0.07f);                      /* cartucho entrando no tubo */
-            if (pLk) { pLk = false; pT = 0.3f; }
+            if (pLk) { pLk = false; pT = 0.3f; SFX(SND_SG_PF, 0.95f); }
             if (g_w[1].mag >= 6 || g_w[1].res <= 0) sFin = true;
         }
         if (sU >= 1.0f) { sU = 0; sLd = false; if (sFin) { sFin = false; sS = 3; sT = 0; } }
@@ -1348,6 +1505,17 @@ static void camera_update(void)
 static void update_play(float dt, const Input *in)
 {
     g_tt += dt;
+    {   /* gemidos dos zumbis (mesma logica do HTML: a cada 3-8 s, volume por distancia) */
+        static float gt = 3.0f; gt -= dt;
+        if (gt <= 0) {
+            gt = 3.0f + frand() * 5.0f;
+            float best = 1e9f;
+            for (int i = 0; i < MAX_Z; i++) if (g_z[i].used && !g_z[i].dead) {
+                float dd = hypotf(g_z[i].pos.x - P.x, g_z[i].pos.z - P.z); if (dd < best) best = dd;
+            }
+            if (best < 1e8f) SFX(SND_GROAN0 + (int)(frand() * 3.99f), minf_(0.3f, 0.6f / (1.0f + best * 0.4f)) / 0.3f);
+        }
+    }
     float sens = g_ads ? 0.55f : 1.0f;
     P.yaw -= in->rx * 2.6f * sens * dt;
     P.pitch = clampf(P.pitch + (LOOK_INVERT_Y ? -1.0f : 1.0f) * in->ry * 1.8f * sens * dt, -1.45f, 1.45f);
@@ -1378,9 +1546,10 @@ static void update_play(float dt, const Input *in)
     bool sgInterrupt = W == 1 && (sS == 2 || sS == 3) && g_w[1].mag > 0 && !pLk;
     if (in->fire && sw < 0.05f && swT < 0 && (rl < 0 || sgInterrupt) && fcd <= 0) {
         if (g_w[W].mag > 0) {
+            snd_stop_tag(TAG_CLIP);
             if (W == 1) { sS = 0; sFin = false; rl = -1; shoot_sg(); fcd = 0.74f; }
             else { shoot_ak(); fcd = 0.095f; }
-        } else { fcd = 0.3f; do_reload(); }
+        } else { fcd = 0.3f; SFX(SND_CLICK, 1.0f); do_reload(); }
     }
     if (rl >= 0 && W == 0) {
         float old = rl; rl += dt / rlD;
@@ -1967,9 +2136,10 @@ static void render_frame(void)
 
 int main(int argc, char *argv[])
 {
-    (void)argc; (void)argv;
+    (void)argc;
     tiny3d_Init(1024 * 1024);
     ioPadInit(7);
+    audio_start(argv && argv[0] ? argv[0] : NULL);
     font_init();
     world_init();
     game_reset();
@@ -1999,6 +2169,7 @@ int main(int argc, char *argv[])
             if (in.start) { game_reset(); g_state = ST_PLAY; }
             break;
         }
+        { static bool dr; if (!dr && g_audio_ok) { dr = true; snd_play(SND_DRONE, 1.0f, 1, 0); } }
         rumble_update(dt);
         render_frame();
         tiny3d_Flip();

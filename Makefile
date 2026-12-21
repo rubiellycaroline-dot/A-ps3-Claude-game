@@ -15,7 +15,10 @@ LIBS       := -lfont3d -ltiny3d -lrsx -lsimdmath -lgcm_sys -lio -lsysutil -lrt -
 CFLAGS     = -g -O2 -Wall -std=c11 -mcpu=cell $(MACHDEP) $(INCLUDE)
 LDFLAGS    = $(MACHDEP) -Wl,-Map,$(notdir $@).map
 
-ifneq ($(BUILD),$(notdir $(CURDIR)))
+ROOT       ?= $(CURDIR)
+export ROOT
+
+ifneq ($(CURDIR),$(ROOT)/$(BUILD))
 
 export OUTPUT   := $(CURDIR)/$(TARGET)
 export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
@@ -43,19 +46,12 @@ export LIBPATHS := $(LIBPSL1GHT_LIB) -L$(PORTLIBS)/lib
 
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
-	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $(OUTPUT).elf
 
 clean:
 	@rm -rf $(BUILD) $(OUTPUT).elf $(OUTPUT).self $(OUTPUT).fake.self $(OUTPUT).pkg
 
-pkg: $(BUILD)
-	@mkdir -p $(PKGFILES)/USRDIR
-	@cp $(DATA)/ICON0.PNG $(PKGFILES)/ 2>/dev/null || true
-	@cp $(DATA)/PIC1.PNG $(PKGFILES)/ 2>/dev/null || true
-	@$(PSL1GHT)/bin/sfo.py --title "$(TITLE)" --appid "$(APPID)" -f $(PSL1GHT)/bin/sfo.xml $(PKGFILES)/PARAM.SFO
-	@$(PSL1GHT)/bin/make_self_npdrm $(OUTPUT).elf $(PKGFILES)/USRDIR/EBOOT.BIN $(CONTENTID)
-	@$(PSL1GHT)/bin/pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg
-	@echo "PKG gerado com sucesso: $(TARGET).pkg"
+pkg: $(BUILD) $(OUTPUT).pkg
 
 else
 

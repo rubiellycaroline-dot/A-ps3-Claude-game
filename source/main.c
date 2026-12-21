@@ -52,8 +52,8 @@
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
-#define FOV_HIP            60.0f
-#define FOV_ADS            45.0f
+#define FOV_HIP            72.0f
+#define FOV_ADS            52.0f
 
 #define PI_F   3.14159265358979f
 #define TAU_F  6.28318530717959f
@@ -1911,8 +1911,7 @@ static void render_frame(void)
                      TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
     g_vtx = 0;
     tiny3d_Project3D();
-    float aspect = (float)Video_Resolution.width / (float)Video_Resolution.height;
-    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, aspect, 0.1f, 250.0f);
+    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, SCR_W / SCR_H, 0.1f, 250.0f);
     tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);

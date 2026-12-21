@@ -431,7 +431,7 @@ static void gl_limb(const Xf *x, V3 a, V3 b, float w, float d, V3 base)
 }
 
 /* ------------------------------------------------------------------------ */
-/*  4b. VIBRACAO (ioPadSetActuator)                                         */
+/*  4b. VIBRACAO (ioPadSetActDirect)                                        */
 /*      motor pequeno = liga/desliga, motor grande = 0..255.                */
 /*      rumble(pequeno_on, forca_grande, duracao_s): pedidos simultaneos    */
 /*      se combinam (vale a maior forca e a maior duracao).                 */
@@ -454,7 +454,10 @@ static void rumble_apply(void)
     int s = g_rum.st > 0.0f ? 1 : 0;
     int l = g_rum.lt > 0.0f ? g_rum.lv : 0;
     if (s != g_rum_ls || l != g_rum_ll) {
-        ioPadSetActuator(g_pad_port, (unsigned char)s, (unsigned char)l);
+        padActParam act = {0};
+        act.small_motor = (u8)s;
+        act.large_motor = (u8)l;
+        ioPadSetActDirect((u32)g_pad_port, &act);
         g_rum_ls = s; g_rum_ll = l;
     }
 }

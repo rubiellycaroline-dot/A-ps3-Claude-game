@@ -22,7 +22,9 @@ jobs:
           rm -rf /tmp/ps3dev-docker
           git clone --depth 1 https://github.com/ps3dev/ps3dev-docker.git /tmp/ps3dev-docker
           sed -i 's/apt-get -y install /apt-get -y install cmake /' /tmp/ps3dev-docker/Dockerfile
+          sed -i 's|./toolchain.sh &&|./toolchain.sh 1 2 3 4 5 6 7 8 \&\&|' /tmp/ps3dev-docker/Dockerfile
           grep -q 'apt-get -y install cmake ' /tmp/ps3dev-docker/Dockerfile
+          grep -q './toolchain.sh 1 2 3 4 5 6 7 8' /tmp/ps3dev-docker/Dockerfile
           docker build -t ps3dev-docker /tmp/ps3dev-docker
 
       - name: Compilar e gerar PKG

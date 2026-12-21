@@ -454,7 +454,10 @@ static void rumble_apply(void)
     int s = g_rum.st > 0.0f ? 1 : 0;
     int l = g_rum.lt > 0.0f ? g_rum.lv : 0;
     if (s != g_rum_ls || l != g_rum_ll) {
-        ioPadSetActuator(g_pad_port, (unsigned char)s, (unsigned char)l);
+        padActParam act = {0};
+        act.small_motor = (u8)s;
+        act.large_motor = (u8)l;
+        ioPadSetActDirect((u32)g_pad_port, &act);
         g_rum_ls = s; g_rum_ll = l;
     }
 }
@@ -1908,9 +1911,8 @@ static void render_frame(void)
                      TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
     g_vtx = 0;
     tiny3d_Project3D();
-    /* tiny3d_Clear() deixa a projecao como identidade: definir a perspectiva a cada quadro.
-       near = 1/540 faz o FOV vertical valer T3D_BASE_FOV_DEG (meia tela = 540 unidades). */
-    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, 1.0f, 1.0f / 540.0f, 300.0f);
+    float aspect = (float)Video_Resolution.width / (float)Video_Resolution.height;
+    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, aspect, 0.1f, 250.0f);
     tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);

@@ -35,9 +35,9 @@ jobs:
               set -e
               rm -rf /tmp/tiny3D
               git clone --depth 1 https://github.com/wargio/tiny3D.git /tmp/tiny3D
+              mkdir -p "$PS3DEV/portlibs/ppu/include" "$PS3DEV/portlibs/ppu/lib"
               make -C /tmp/tiny3D/lib install
               make -C /tmp/tiny3D/libfont install
-              make
               make pkg
             '
 

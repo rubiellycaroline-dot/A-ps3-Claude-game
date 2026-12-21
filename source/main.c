@@ -40,7 +40,7 @@
 /*  1. CONFIGURACAO E CONVENCOES DO TINY3D                                  */
 /*     Se a imagem sair espelhada/invertida/zoom estranho, mexa AQUI.        */
 /* ------------------------------------------------------------------------ */
-#define T3D_BASE_FOV_DEG   90.0f  /* FOV vertical assumido do tiny3d_Project3D() */
+#define T3D_BASE_FOV_DEG   90.0f  /* FOV horizontal assumido do tiny3d_Project3D() */
 #define T3D_EYE_Z_SIGN    -1.0f   /*  1: camera olha p/ -Z (estilo OpenGL); -1: olha p/ +Z */
 #define T3D_ROT_SIGN       1.0f   /* sinal dos angulos de MatrixRotationX/Y/Z               */
 #define T3D_MUL_AB_FIRST   1      /* 1: MatrixMultiply(a,b) aplica 'a' primeiro (vetor-linha) */
@@ -665,6 +665,31 @@ static void draw_prop(const Prop *p, MATRIX view)
     else gl_box(&x, v3(0, 0, 0), p->dim, p->col, p->type == PR_GLOW ? 1 : 0);
 }
 
+/* Tiny3D nao faz clipping no plano near: vertice atras da camera (w<0) estica o poligono
+   ("tudo esticado pra baixo"). Entao so emitimos quads inteiros na frente da camera,
+   subdividindo os que cruzam o plano (corner colors c00,c01,c11,c10 = (x0,z0),(x0,z1),(x1,z1),(x1,z0)). */
+static bool pt_front(float x, float y, float z)
+{
+    return vdot(vsub(v3(x, y, z), g_cam), g_fwd) > 0.15f;
+}
+static void gquad(float x0, float x1, float z0, float z1, float y,
+                  unsigned c00, unsigned c01, unsigned c11, unsigned c10, int depth)
+{
+    int n = pt_front(x0, y, z0) + pt_front(x1, y, z0) + pt_front(x1, y, z1) + pt_front(x0, y, z1);
+    if (n == 0) return;
+    if (n < 4) {
+        if (depth <= 0) return;
+        float xm = 0.5f * (x0 + x1), zm = 0.5f * (z0 + z1);
+        gquad(x0, xm, z0, zm, y, c00, c01, c11, c10, depth - 1);
+        gquad(xm, x1, z0, zm, y, c00, c01, c11, c10, depth - 1);
+        gquad(x0, xm, zm, z1, y, c00, c01, c11, c10, depth - 1);
+        gquad(xm, x1, zm, z1, y, c00, c01, c11, c10, depth - 1);
+        return;
+    }
+    vtx(x0, y, z1, c01); vtx(x1, y, z1, c11); vtx(x1, y, z0, c10); vtx(x0, y, z0, c00);
+    g_vtx += 4;
+}
+
 /* chao com iluminacao por vertice (gouraud): poças de luz dos postes e do fogo */
 #define GT 16
 static void draw_ground(MATRIX view)
@@ -687,19 +712,20 @@ static void draw_ground(MATRIX view)
             float x0 = -32.0f + i * tile, z0 = -32.0f + j * tile, x1 = x0 + tile, z1 = z0 + tile;
             V3 mid = v3((x0 + x1) * 0.5f, 0, (z0 + z1) * 0.5f);
             if (!cull_ok(&(Xf){ .vs = false }, mid, tile)) continue;
-            vtx(x0, 0, z1, gc[i][j + 1]);
-            vtx(x1, 0, z1, gc[i + 1][j + 1]);
-            vtx(x1, 0, z0, gc[i + 1][j]);
-            vtx(x0, 0, z0, gc[i][j]);
-            g_vtx += 4;
+            gquad(x0, x1, z0, z1, 0.0f, gc[i][j], gc[i][j + 1], gc[i + 1][j + 1], gc[i + 1][j], 3);
         }
     tiny3d_End();
     /* terreno externo, escuro */
     unsigned oc = pack_rgba(vmul(FOG_COL, 0.9f), 1.0f);
     tiny3d_SetPolygon(TINY3D_QUADS);
-    vtx(-200, -0.03f, 200, oc); vtx(200, -0.03f, 200, oc); vtx(200, -0.03f, -200, oc); vtx(-200, -0.03f, -200, oc);
+    for (int i = -20; i < 20; i++)
+        for (int j = -20; j < 20; j++) {
+            float x0 = i * 10.0f, z0 = j * 10.0f;
+            if (x0 >= -32 && x0 + 10 <= 32 && z0 >= -32 && z0 + 10 <= 32) continue;
+            if (!cull_ok(&(Xf){ .vs = false }, v3(x0 + 5, 0, z0 + 5), 8.0f)) continue;
+            gquad(x0, x0 + 10, z0, z0 + 10, -0.03f, oc, oc, oc, oc, 3);
+        }
     tiny3d_End();
-    g_vtx += 4;
 }
 
 static void draw_sky(float yaw, float pitch, float roll, float zoom)
@@ -709,7 +735,10 @@ static void draw_sky(float yaw, float pitch, float roll, float zoom)
     unsigned sc = pack_rgba(v3(0.80f, 0.85f, 1.0f), 1.0f);
     tiny3d_SetPolygon(TINY3D_TRIANGLES);
     for (int i = 0; i < g_nstars; i++)
+    {
+        if (vdot(g_stars[i][0], g_fwd) < 0.2f || vdot(g_stars[i][1], g_fwd) < 0.2f || vdot(g_stars[i][2], g_fwd) < 0.2f) continue; /* sem clipping */
         for (int k = 0; k < 3; k++) vtx(g_stars[i][k].x, g_stars[i][k].y, g_stars[i][k].z, sc);
+    }
     tiny3d_End();
     /* lua: disco de 14 lados */
     V3 d = vnorm(v3(-60, 55, 30));
@@ -722,6 +751,7 @@ static void draw_sky(float yaw, float pitch, float roll, float zoom)
         V3 p0 = vadd(c, vadd(vmul(t1, cosf(a0) * 4.6f), vmul(t2, sinf(a0) * 4.6f)));
         V3 p1 = vadd(c, vadd(vmul(t1, cosf(a1) * 4.6f), vmul(t2, sinf(a1) * 4.6f)));
         if (vdot(vcross(vsub(p0, c), vsub(p1, c)), d) > 0) { V3 t = p0; p0 = p1; p1 = t; }
+        if (vdot(c, g_fwd) < 1.0f || vdot(p0, g_fwd) < 1.0f || vdot(p1, g_fwd) < 1.0f) continue;
         vtx(c.x, c.y, c.z, mc); vtx(p0.x, p0.y, p0.z, mc); vtx(p1.x, p1.y, p1.z, mc);
     }
     tiny3d_End();
@@ -1911,7 +1941,15 @@ static void render_frame(void)
                      TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
     g_vtx = 0;
     tiny3d_Project3D();
-    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, SCR_W / SCR_H, 0.1f, 250.0f);
+    /* Tiny3D: w = z*k (k = near*far/(far-near)) e o viewport 3D assume 1920x1080,
+       entao a matriz precisa ser escalada por k. Montamos FOV horizontal = BASE_FOV. */
+    MATRIX proj = MatrixProjPerspective(T3D_BASE_FOV_DEG, 1.0f, 0.00125f, 300.0f);
+    {
+        const float k = 0.00125f * 300.0f / (300.0f - 0.00125f);
+        const float cot_h = 1.0f / tanf(0.5f * T3D_BASE_FOV_DEG * PI_F / 180.0f);
+        proj.data[0][0] =  960.0f * k * cot_h;
+        proj.data[1][1] = -960.0f * k * cot_h;
+    }
     tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);

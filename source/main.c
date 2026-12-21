@@ -52,8 +52,8 @@
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
-#define FOV_HIP            72.0f
-#define FOV_ADS            52.0f
+#define FOV_HIP            60.0f
+#define FOV_ADS            45.0f
 
 #define PI_F   3.14159265358979f
 #define TAU_F  6.28318530717959f

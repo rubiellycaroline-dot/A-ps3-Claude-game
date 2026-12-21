@@ -11,8 +11,8 @@ INCLUDES   := include
 include $(PSL1GHT)/ppu_rules
 
 export LD := $(PREFIX)gcc
-LIBS       := -lfont3d -ltiny3d -lrsx -lsimdmath -lgcm_sys -lio -lsysutil -lrt -llv2 -lm
-CFLAGS     = -g -O2 -Wall -std=c11 -mcpu=cell $(MACHDEP) $(INCLUDE)
+LIBS       := -lfont3d -ltiny3d -lrsx -lsimdmath -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
+CFLAGS     = -g -O2 -Wall -std=gnu11 -mcpu=cell $(MACHDEP) $(INCLUDE)
 LDFLAGS    = $(MACHDEP) -Wl,-Map,$(notdir $@).map
 
 ROOT       ?= $(CURDIR)

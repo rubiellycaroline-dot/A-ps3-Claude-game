@@ -215,10 +215,11 @@ static int g_light_flash = -1;             /* indice da luz do clarao */
 enum { SND_SHOT, SND_HIT, SND_CLICK, SND_HURT, SND_KILL, SND_BUY,
        SND_GROAN0, SND_GROAN1, SND_GROAN2, SND_GROAN3, SND_DRONE,
        SND_AK_T, SND_AK_E, SND_SG_SHOT, SND_SG_PB, SND_SG_PF, SND_SG_INS, SND_SG_SHELL, SND_SG_ST,
+       SND_SWISH,
        SND_COUNT };
 static const char *SND_NAME[SND_COUNT] = { "shot", "hit", "click", "hurt", "kill", "buy",
     "groan0", "groan1", "groan2", "groan3", "drone",
-    "ak_t", "ak_e", "sg_shot", "sg_pb", "sg_pf", "sg_ins", "sg_shell", "sg_st" };
+    "ak_t", "ak_e", "sg_shot", "sg_pb", "sg_pf", "sg_ins", "sg_shell", "sg_st", "swish" };
 typedef struct { const short *d; int n; } SndBuf;
 static SndBuf g_snd[SND_COUNT];
 static short *g_sndmem;
@@ -327,6 +328,23 @@ static void audio_thread(void *arg)
     sysThreadExit(0);
 }
 
+/* whoosh da faca: ruido filtrado com envelope (gerado em codigo, sem arquivo) */
+static short g_swish[9600];
+static void snd_gen_swish(void)
+{
+    unsigned r = 12345u; float lp = 0, lp2 = 0;
+    for (int i = 0; i < 9600; i++) {
+        float t = (float)i / 9600.0f;
+        r = r * 1664525u + 1013904223u;
+        float n = ((float)(r >> 8) / 8388608.0f) - 1.0f;
+        float k = 0.10f + 0.55f * t;                         /* filtro abre: som sobe */
+        lp += (n - lp) * k; lp2 += (lp - lp2) * k;
+        float env = sinf(t * PI_F); env *= env;
+        g_swish[i] = (short)(lp2 * env * 9000.0f);
+    }
+    g_snd[SND_SWISH].d = g_swish; g_snd[SND_SWISH].n = 9600;
+}
+
 static void audio_start(const char *argv0)
 {
     char dir[512] = "/dev_hdd0/game/NMORTA001/USRDIR/";
@@ -338,6 +356,7 @@ static void audio_start(const char *argv0)
     snd_load(dir);
     if (!g_sndmem) snd_load("./");
     if (!g_sndmem) return;
+    snd_gen_swish();
     sys_ppu_thread_t tid;
     g_audio_run = 1;
     sysThreadCreate(&tid, audio_thread, NULL, 1000, 64 * 1024, 0, "audio");
@@ -426,16 +445,69 @@ static const signed char FV[6][4][3] = {
     { { -1, -1, -1 }, { 1, -1, -1 }, { 1, -1, 1 }, { -1, -1, 1 } }
 };
 
+/* ---- camada de desenho com recorte no plano near (o Tiny3D nao recorta) ----
+   Fora do modo g_nearcull tudo passa direto. Em g_nearcull (armas/maos, espaco da camera) os
+   poligonos vao para um buffer e, no t3_end(), sao recortados em depth >= NEAR_D. */
+#define NEAR_D 0.06f
+typedef struct { float x, y, z; unsigned c; } T3V;
+static bool g_nearcull;
+static const Xf *g_cx;
+static bool g_t3buf;
+static int g_t3type, g_t3n;
+static T3V g_t3v[4096];
+static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
+static void t3_begin(type_polygon t)
+{
+    g_t3buf = g_nearcull && g_cx && g_cx->vs && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
+    if (g_t3buf) { g_t3type = (int)t; g_t3n = 0; } else tiny3d_SetPolygon(t);
+}
 static inline void vtx(float x, float y, float z, unsigned rgba)
 {
+    if (g_t3buf) { if (g_t3n < 4096) { T3V *v = &g_t3v[g_t3n++]; v->x = x; v->y = y; v->z = z; v->c = rgba; } return; }
     tiny3d_VertexPos(x, y, z);
     tiny3d_VertexColor(rgba);
+}
+static float t3_depth(const T3V *v)
+{
+    V3 w = r3_app(&g_cx->r, vmul(v3(v->x, v->y, v->z), g_cx->s));
+    return -(g_cx->p.z + w.z);
+}
+static int t3_end(void)
+{
+    if (!g_t3buf) return tiny3d_End();
+    g_t3buf = false;
+    int per = g_t3type == (int)TINY3D_QUADS ? 4 : 3;
+    bool open = false;
+    for (int i = 0; i + per <= g_t3n; i += per) {
+        T3V out[8]; int m = 0;
+        for (int k = 0; k < per; k++) {
+            const T3V *a = &g_t3v[i + k], *b = &g_t3v[i + (k + 1) % per];
+            float da = t3_depth(a), db = t3_depth(b);
+            bool ia = da >= NEAR_D, ib = db >= NEAR_D;
+            if (ia) out[m++] = *a;
+            if (ia != ib) {
+                float t = (NEAR_D - da) / (db - da);
+                T3V n = *a; n.x = a->x + (b->x - a->x) * t; n.y = a->y + (b->y - a->y) * t; n.z = a->z + (b->z - a->z) * t;
+                out[m++] = n;
+            }
+        }
+        if (m < 3) continue;
+        if (!open) { tiny3d_SetPolygon(TINY3D_TRIANGLES); open = true; }
+        for (int k = 1; k + 1 < m; k++) {
+            tiny3d_VertexPos(out[0].x, out[0].y, out[0].z); tiny3d_VertexColor(out[0].c);
+            tiny3d_VertexPos(out[k].x, out[k].y, out[k].z); tiny3d_VertexColor(out[k].c);
+            tiny3d_VertexPos(out[k + 1].x, out[k + 1].y, out[k + 1].z); tiny3d_VertexColor(out[k + 1].c);
+        }
+    }
+    if (open) tiny3d_End();
+    g_t3n = 0;
+    return 0;
 }
 
 /* retorna false se o objeto esta atras da camera / longe demais */
 static bool cull_ok(const Xf *x, V3 wc, float rad)
 {
-    if (x->vs) return true;
+    if (x->vs) return !g_nearcull || (-wc.z + rad) >= NEAR_D;   /* so descarta se estiver totalmente atras */
     V3 d = vsub(wc, g_cam);
     float lim = FAR_DIST + rad;
     if (vdot(d, d) > lim * lim) return false;
@@ -463,14 +535,14 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
         col[f] = pack_rgba(cc, 1.0f);
     }
     if (!nv) return;
-    tiny3d_SetMatrixModelView((MATRIX *)&x->m);
-    tiny3d_SetPolygon(TINY3D_QUADS);
+    t3_mv(x);
+    t3_begin(TINY3D_QUADS);
     for (int f = 0; f < 6; f++) {
         if (!vis[f]) continue;
         for (int k = 0; k < 4; k++)
             vtx(c.x + FV[f][k][0] * h.x, c.y + FV[f][k][1] * h.y, c.z + FV[f][k][2] * h.z, col[f]);
     }
-    tiny3d_End();
+    t3_end();
     g_vtx += nv * 4;
 }
 
@@ -509,9 +581,9 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         if (vbot) { V3 nb = vmul(nt, -1.0f); cbot = pack_rgba(mode ? base : (x->vs ? shade_view(nb, base) : shade_world(fb, nb, base)), 1.0f); }
     }
     if (!nv && !vtop && !vbot) return;
-    tiny3d_SetMatrixModelView((MATRIX *)&x->m);
+    t3_mv(x);
     if (nv) {
-        tiny3d_SetPolygon(TINY3D_QUADS);
+        t3_begin(TINY3D_QUADS);
         for (int i = 0; i < sides; i++) {
             if (!vis[i]) continue;
             float a0 = (float)i * TAU_F / sides, a1 = (float)(i + 1) * TAU_F / sides;
@@ -521,11 +593,11 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
             vtx(c.x + c0 * rt, c.y + hh, c.z + s0 * rt, col[i]);
             vtx(c.x + c1 * rt, c.y + hh, c.z + s1 * rt, col[i]);
         }
-        tiny3d_End();
+        t3_end();
         g_vtx += nv * 4;
     }
     if (vtop || vbot) {
-        tiny3d_SetPolygon(TINY3D_TRIANGLES);
+        t3_begin(TINY3D_TRIANGLES);
         for (int i = 0; i < sides; i++) {
             float a0 = (float)i * TAU_F / sides, a1 = (float)(i + 1) * TAU_F / sides;
             if (vtop) {
@@ -541,7 +613,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
                 g_vtx += 3;
             }
         }
-        tiny3d_End();
+        t3_end();
     }
 }
 
@@ -808,11 +880,11 @@ static void draw_prop(const Prop *p, MATRIX view)
 /* Tiny3D nao faz clipping no plano near: vertice atras da camera (w<0) estica o poligono
    ("tudo esticado pra baixo"). Entao so emitimos quads inteiros na frente da camera,
    subdividindo os que cruzam o plano (corner colors c00,c01,c11,c10 = (x0,z0),(x0,z1),(x1,z1),(x1,z0)). */
-/* ATENCAO: tiny3d_End() com lote vazio NAO fecha o poligono e todo SetPolygon seguinte falha
+/* ATENCAO: t3_end() com lote vazio NAO fecha o poligono e todo SetPolygon seguinte falha
    (tela preta, ate o 2D). Por isso abrimos o lote so quando ha o primeiro vertice. */
 static int g_bo;
-static void batch_open(type_polygon t) { if (!g_bo) { tiny3d_SetPolygon(t); g_bo = 1; } }
-static void batch_close(void) { if (g_bo) { tiny3d_End(); g_bo = 0; } }
+static void batch_open(type_polygon t) { if (!g_bo) { t3_begin(t); g_bo = 1; } }
+static void batch_close(void) { if (g_bo) { t3_end(); g_bo = 0; } }
 static bool pt_front(float x, float y, float z)
 {
     return vdot(vsub(v3(x, y, z), g_cam), g_fwd) > 0.15f;
@@ -1209,8 +1281,8 @@ static void zpart(Zombie *z, const Xf *x, bool draw, int id, V3 c, V3 h, V3 col)
 static void zombie_walk(Zombie *z, Xf root, bool draw)
 {
     const ZPose *q = &z->q;
-    const V3 skin = z->skin, dark = vmul(z->skin, 0.7f), shirt = z->shirt, pants = z->pants;
-    const V3 gore = hex3(0x6a2a22), mouth = hex3(0x120808), shoe = hex3(0x141211), eye = hex3(0xffd23a);
+    const V3 skin = z->skin, shirt = z->shirt, pants = z->pants;
+    const V3 eye = hex3(0xffd23a);
     if (!draw) z->npb = 0;                 /* so a coleta (nao o desenho) refaz as caixas */
     Xf r = root;
     xf_translate(&r, z->pos); xf_roty(&r, z->yaw); xf_scale(&r, z->scale);
@@ -1221,23 +1293,27 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     Xf tor = hips;
     xf_rotx(&tor, q->t_rx); xf_roty(&tor, q->t_ry); xf_rotz(&tor, q->t_rz);
 
+    /* modelo identico ao HTML: torso, cabeca arredondada, bracos e pernas como UMA caixa rigida cada */
     zpart(z, &tor, draw, PT_TORSO, v3(0, 0.352f, 0), v3(0.317f, 0.352f, 0.176f), shirt);
-    if (draw) gl_box(&tor, v3(0.127f, 0.436f, 0.183f), v3(0.085f, 0.10f, 0.007f), gore, 0);
-    if (draw) gl_box(&tor, v3(0, 0.02f, 0), v3(0.325f, 0.03f, 0.18f), vmul(pants, 1.1f), 0);   /* cinto */
+    if (draw) gl_box(&tor, v3(0.127f, 0.436f, 0.183f), v3(0.085f, 0.10f, 0.007f), skin, 0);   /* camisa rasgada */
 
     if (!z->headGone) {
         Xf hd = tor;
         xf_translate(&hd, v3(0, 0.9f, 0)); xf_rotx(&hd, q->h_rx); xf_roty(&hd, q->h_ry); xf_rotz(&hd, q->h_rz);
-        if (draw) gl_cyl(&hd, v3(0, 0, 0), 0.19f, 0.16f, 0.40f, skin, 10, true, 0);
-        else zpart(z, &hd, false, PT_HEAD, v3(0, 0, 0), v3(0.19f, 0.20f, 0.19f), skin);
-        if (draw) {
-            gl_box(&hd, v3(-0.07f, 0.03f, 0.18f), v3(0.025f, 0.03f, 0.012f), eye, 1);
-            gl_box(&hd, v3(0.07f, 0.03f, 0.18f), v3(0.025f, 0.03f, 0.012f), eye, 1);
-            Xf jw = hd;
-            xf_translate(&jw, v3(0, -0.08f, 0.06f)); xf_rotx(&jw, q->jaw * 0.7f);
-            gl_box(&jw, v3(0, -0.02f, 0.06f), v3(0.075f, 0.022f, 0.07f), dark, 0);
-            gl_box(&hd, v3(0, -0.075f, 0.172f), v3(0.06f, 0.016f, 0.012f), mouth, 0);
-        }
+        if (draw) {   /* cabeca "lathe" do HTML: cilindro com quinas arredondadas (chanfro nas pontas) */
+            gl_cyl(&hd, v3(0, 0.00f, 0), 0.19f, 0.19f, 0.24f, skin, 12, false, 0);
+            gl_cyl(&hd, v3(0, 0.16f, 0), 0.11f, 0.19f, 0.08f, skin, 12, true, 0);
+            gl_cyl(&hd, v3(0, -0.16f, 0), 0.19f, 0.11f, 0.08f, skin, 12, true, 0);
+            /* olhos amarelos com brilho (halo aditivo do HTML) */
+            bool run = z->sp > 2.2f;
+            V3 glow = vadd(vmul(skin, run ? 0.4f : 0.65f), vmul(hex3(0xffb020), run ? 0.6f : 0.35f));
+            for (int e = -1; e <= 1; e += 2) {
+                Xf ey = hd;
+                xf_translate(&ey, v3(e * 0.07f, 0.03f, 0.1806f)); xf_roty(&ey, e * 0.38f);
+                gl_box(&ey, v3(0, 0, -0.004f), v3(0.032f, 0.066f, 0.004f), glow, 1);
+                gl_box(&ey, v3(0, 0, 0.0f), v3(0.021f, 0.048f, 0.004f), eye, 1);
+            }
+        } else zpart(z, &hd, false, PT_HEAD, v3(0, 0, 0), v3(0.19f, 0.20f, 0.19f), skin);
     } else if (draw) {
         gl_box(&tor, v3(0, 0.72f, 0), v3(0.07f, 0.03f, 0.07f), hex3(0x5a1010), 0);
     }
@@ -1247,20 +1323,12 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
         if (!z->sev[PT_ARML + k]) {
             Xf sh = tor;
             xf_translate(&sh, v3(s * 0.436f, 0.634f, 0)); xf_rotx(&sh, q->sh_rx[k]); xf_rotz(&sh, q->sh_rz[k]);
-            zpart(z, &sh, draw, PT_ARML + k, v3(0, -0.175f, 0), v3(0.105f, 0.175f, 0.105f), skin);
-            Xf fo = sh;
-            xf_translate(&fo, v3(0, -0.35f, 0)); xf_rotx(&fo, q->fo_rx[k]);
-            zpart(z, &fo, draw, PT_ARML + k, v3(0, -0.175f, 0), v3(0.095f, 0.175f, 0.095f), skin);
-            if (draw) gl_box(&fo, v3(0, -0.385f, 0), v3(0.07f, 0.05f, 0.085f), dark, 0);
+            zpart(z, &sh, draw, PT_ARML + k, v3(0, -0.352f, 0), v3(0.105f, 0.352f, 0.105f), skin);
         }
         if (!z->sev[PT_LEGL + k]) {
             Xf hp = hips;
             xf_translate(&hp, v3(s * 0.155f, 0, 0)); xf_rotx(&hp, q->hp_rx[k]);
-            zpart(z, &hp, draw, PT_LEGL + k, v3(0, -0.175f, 0), v3(0.134f, 0.175f, 0.134f), pants);
-            Xf kn = hp;
-            xf_translate(&kn, v3(0, -0.35f, 0)); xf_rotx(&kn, q->kn_rx[k]);
-            zpart(z, &kn, draw, PT_LEGL + k, v3(0, -0.175f, 0), v3(0.12f, 0.175f, 0.12f), pants);
-            if (draw) gl_box(&kn, v3(0, -0.385f, 0.07f), v3(0.115f, 0.04f, 0.17f), shoe, 0);
+            zpart(z, &hp, draw, PT_LEGL + k, v3(0, -0.352f, 0), v3(0.134f, 0.352f, 0.134f), pants);
         }
     }
 }
@@ -1274,6 +1342,78 @@ static void zombies_draw(MATRIX view)
 {
     Xf root = xf_world(view, true);
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_walk(&g_z[i], root, true);
+}
+
+
+/* ------------------------------------------------------------------------ */
+/*  SOMBRAS: uma textura 64x64 (gradiente radial, gerada no codigo) desenhada */
+/*  como quad no chao. A CPU so calcula posicao/escala/rotacao; o RSX faz o   */
+/*  resto. Sombra longa na direcao oposta a lua + mancha de contato.         */
+/* ------------------------------------------------------------------------ */
+static unsigned *g_shtex; static unsigned g_shoff;
+static void shadow_init(void)
+{
+    g_shtex = (unsigned *)tiny3d_AllocTexture(64 * 64 * 4);
+    if (!g_shtex) return;
+    g_shoff = tiny3d_TextureOffset(g_shtex);
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            float dx = ((float)x + 0.5f) / 32.0f - 1.0f, dy = ((float)y + 0.5f) / 32.0f - 1.0f;
+            float r = sqrtf(dx * dx + dy * dy);
+            float a = r < 1.0f ? (1.0f - r) : 0.0f;
+            a = a * a * (3.0f - 2.0f * a);                 /* borda suave */
+            g_shtex[y * 64 + x] = (unsigned)(a * 255.0f) << 24;   /* A8R8G8B8: preto com alfa */
+        }
+}
+
+/* quad de sombra no chao: centro (cx,cz), semi-eixos a (ao longo de u) e b (perpendicular) */
+static void shadow_quad(float cx, float cz, float ux, float uz, float a, float b, float alpha)
+{
+    if (alpha < 0.02f) return;
+    const float y = 0.025f;
+    float vx = -uz, vz = ux;
+    float px[4] = { cx - ux * a - vx * b, cx + ux * a - vx * b, cx + ux * a + vx * b, cx - ux * a + vx * b };
+    float pz[4] = { cz - uz * a - vz * b, cz + uz * a - vz * b, cz + uz * a + vz * b, cz - uz * a + vz * b };
+    static const float U[4] = { 0, 1, 1, 0 }, Vt[4] = { 0, 0, 1, 1 };
+    for (int i = 0; i < 4; i++) if (!pt_front(px[i], y, pz[i])) return;   /* sem clipping: nada atras da camera */
+    batch_open(TINY3D_QUADS);
+    unsigned c = 0x00ffffffu | ((unsigned)(clampf(alpha, 0, 1) * 255.0f) & 255u);
+    for (int i = 0; i < 4; i++) {
+        tiny3d_VertexPos(px[i], y, pz[i]);
+        tiny3d_VertexColor(c);
+        tiny3d_VertexTexture(U[i], Vt[i]);
+    }
+    g_vtx += 4;
+}
+
+static void draw_shadows(MATRIX view)
+{
+    if (!g_shtex) return;
+    MATRIX m = view;
+    tiny3d_SetMatrixModelView(&m);
+    tiny3d_SetTextureWrap(0, g_shoff, 64, 64, 64 * 4, TINY3D_TEX_FORMAT_A8R8G8B8, TEXTWRAP_CLAMP, TEXTWRAP_CLAMP, TEXTURE_LINEAR);
+    g_bo = 0;
+    /* a lua esta em (-60,55,30): a sombra cai para o lado oposto */
+    const float lx = 60.0f, lz = -30.0f, ll = sqrtf(lx * lx + lz * lz), ux = lx / ll, uz = lz / ll;
+    const float elev = atan2f(55.0f, sqrtf(60.0f * 60.0f + 30.0f * 30.0f));
+    for (int i = 0; i < MAX_Z; i++) {
+        const Zombie *z = &g_z[i];
+        if (!z->used || g_vtx > VTX_BUDGET) continue;
+        float ddx = z->pos.x - g_cam.x, ddz = z->pos.z - g_cam.z, d = sqrtf(ddx * ddx + ddz * ddz);
+        if (d > 45.0f) continue;
+        float fade = clampf((45.0f - d) / 15.0f, 0.0f, 1.0f);
+        float grow = clampf(1.0f + z->pos.y / 1.5f, 0.0f, 1.0f);      /* cresce enquanto o zumbi sai do chao */
+        if (z->dead) {                                                 /* corpo deitado: mancha larga, sem sombra longa */
+            shadow_quad(z->pos.x, z->pos.z, ux, uz, 0.95f * z->scale, 0.55f * z->scale, 0.55f * fade * (z->dieT > 6.0f ? clampf(1.0f - (z->dieT - 6.0f) / 3.0f, 0, 1) : 1.0f));
+            continue;
+        }
+        float h = (z->crawl ? 0.8f : 1.85f) * z->scale * grow;
+        float len = h / tanf(elev);                                    /* comprimento real da sombra */
+        shadow_quad(z->pos.x + ux * len * 0.42f, z->pos.z + uz * len * 0.42f, ux, uz,
+                    len * 0.58f + 0.12f, 0.34f * z->scale * grow, 0.38f * fade * grow);   /* sombra longa */
+        shadow_quad(z->pos.x, z->pos.z, ux, uz, 0.42f * z->scale * grow, 0.42f * z->scale * grow, 0.55f * fade * grow);  /* contato */
+    }
+    batch_close();
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1332,9 +1472,10 @@ static void pad_poll(Input *in)
 /*  9. ARMAS: AK-47 e escopeta pump                                         */
 /* ------------------------------------------------------------------------ */
 typedef struct { int mag, res; } WSt;
-static WSt g_w[2];
-static const int WRES[2] = { 210, 54 };
-static const char *WNAME[2] = { "AK-47", "PUMP 12" };
+static WSt g_w[3];
+static const int WRES[3] = { 210, 54, 0 };
+static const char *WNAME[3] = { "AK-47", "PUMP 12", "FACA" };
+static float kT = -1.0f; static int kAlt; static bool kHit;   /* faca: fase do golpe */
 static int W;                                  /* arma atual */
 static float fcd, rec, kick, adsT, sw, mvS, g_fov = FOV_HIP;
 static int swT = -1;
@@ -1352,7 +1493,7 @@ static float gp_lhk;
 static void weapons_reset(void)
 {
     g_w[0].mag = 30; g_w[0].res = 120; g_w[1].mag = 6; g_w[1].res = 30;
-    W = 0; rl = -1; sS = 0; sT = sU = 0; pT = 9.0f; sgR = sgdn = 0; sLd = sFin = pLk = false;
+    W = 0; kT = -1; rl = -1; sS = 0; sT = sU = 0; pT = 9.0f; sgR = sgdn = 0; sLd = sFin = pLk = false;
     swT = -1; sw = 0; fcd = 0; rec = kick = adsT = 0; g_ads = false; g_flash = 0; gp_magvis = true; gp_magoff = 0;
 }
 
@@ -1361,7 +1502,7 @@ static void do_reload(void)
     if (!(sw < 0.05f) || swT >= 0) return;
     if (W == 0) {
         if (rl < 0 && g_w[0].mag < 30 && g_w[0].res > 0) { tac = g_w[0].mag > 0; rlD = tac ? 2.6f : 3.4f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.9f, 0, TAG_CLIP); }
-    } else if (sS == 0 && rl < 0 && g_w[1].mag < 6 && g_w[1].res > 0) {
+    } else if (W == 1 && sS == 0 && rl < 0 && g_w[1].mag < 6 && g_w[1].res > 0) {
         sS = 1; sT = sU = 0; sLd = sFin = false; rl = 0;
         snd_stop_tag(TAG_CLIP); snd_play(SND_SG_ST, 0.8f, 0, TAG_CLIP);
     }
@@ -1369,7 +1510,7 @@ static void do_reload(void)
 static void do_swap(void)
 {
     if (swT >= 0) return;
-    swT = 1 - W; rl = -1; sS = 0; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
+    swT = (W + 1) % 3; kT = -1; rl = -1; sS = 0; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
 }
 static void do_buy(void)
 {
@@ -1459,16 +1600,27 @@ static void gun_pose(float dt)
             gp_lhk = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.75f) / 0.15f));
             if (!tac && rl > 0.8f && rl < 0.95f) gp_hdl = 0.05f * sinf((rl - 0.8f) / 0.15f * PI_F);
         }
-        gp_x = lerpf(0.15f, 0.0f, a) + cosf(bob * 0.5f) * 0.01f * mvN * (1 - a) - 0.05f * dd;
-        gp_y = lerpf(-0.215f, -0.058f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.012f + brth * 0.003f + 0.06f * dd;
-        gp_z = lerpf(-0.46f, -0.36f, a) + ku * 0.055f + 0.03f * dd;
+        gp_x = (0.14f - 0.05f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
+        gp_y = -0.2f + a * (0.2f - 0.095f) + 0.06f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.012f + brth * 0.003f;
+        gp_z = -0.28f + a * 0.33f + 0.03f * dd + ku * 0.055f;
         gp_rx = ku * 0.16f + 0.3f * dd + brth * 0.004f; gp_ry = -0.12f * dd; gp_rz = 0.25f * dd;
+    } else if (W == 2) {
+        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
+        float k = kT, sl = 0, st = 0;
+        if (k >= 0) {
+            float e = k < 0.35f ? smooth01(k / 0.35f) : 1.0f - smooth01((k - 0.35f) / 0.65f);
+            if (kAlt) st = e; else sl = e;
+        }
+        gp_x = 0.13f + cosf(bob * 0.5f) * 0.012f * mvN - 0.30f * sl - 0.05f * st;
+        gp_y = -0.085f - fabsf(sinf(bob)) * 0.014f * mvN + brth * 0.004f + 0.04f * sl + 0.03f * st;
+        gp_z = -0.36f - 0.16f * st - 0.05f * sl;
+        gp_rx = 0.50f - 0.25f * st - 0.1f * sl + brth * 0.01f; gp_ry = 1.0f - 0.5f * st - 1.0f * sl; gp_rz = -0.4f - 0.6f * sl;
     } else {
         float dn = sgdn;
-        gp_x = lerpf(0.14f, 0.0f, a) + cosf(bob * 0.5f) * 0.01f * mvN * (1 - a) - 0.06f * dn;
-        gp_y = lerpf(-0.20f, -0.050f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + brth * 0.003f + sgR * 0.02f + 0.05f * dn;
-        gp_z = lerpf(-0.40f, -0.33f, a) + sgR * 0.085f - 0.08f * dn;
-        gp_rx = brth * 0.004f + sgR * 0.22f + 0.45f * dn; gp_ry = 0.03f * (1 - a) + 0.2f * dn; gp_rz = -0.9f * dn;
+        gp_x = lerpf(0.12f, 0.0f, a) + cosf(bob * 0.5f) * 0.01f * mvN * (1 - a) - 0.07f * dn;
+        gp_y = lerpf(-0.165f, -0.0425f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + brth * 0.003f + sgR * 0.02f + 0.05f * dn;
+        gp_z = -0.25f + sgR * 0.085f - 0.08f * dn + gp_po * 0.01f;
+        gp_rx = brth * 0.004f + sgR * 0.22f + 0.5f * dn + gp_po * 0.03f; gp_ry = 0.035f * (1 - a) + 0.2f * dn; gp_rz = -1.15f * dn;
     }
     gp_y -= sw * 0.38f; gp_rx -= sw * 0.7f;
 }
@@ -1519,7 +1671,7 @@ static void update_play(float dt, const Input *in)
     float sens = g_ads ? 0.55f : 1.0f;
     P.yaw -= in->rx * 2.6f * sens * dt;
     P.pitch = clampf(P.pitch + (LOOK_INVERT_Y ? -1.0f : 1.0f) * in->ry * 1.8f * sens * dt, -1.45f, 1.45f);
-    g_ads = in->ads && rl < 0 && sS == 0 && swT < 0;
+    g_ads = in->ads && rl < 0 && sS == 0 && swT < 0 && W != 2;
 
     float fw = in->ly, sd = in->lx, l = hypotf(fw, sd);
     if (l > 1.0f) { fw /= l; sd /= l; }
@@ -1543,8 +1695,30 @@ static void update_play(float dt, const Input *in)
     g_fov += (tf - g_fov) * minf_(1.0f, dt * 10.0f);
 
     fcd -= dt;
+    if (W == 2 && in->fire && sw < 0.05f && swT < 0 && kT < 0 && fcd <= 0) {
+        kT = 0; kAlt ^= 1; kHit = false; fcd = 0.45f; SFX(SND_SWISH, 1.0f);
+    }
+    if (kT >= 0) {
+        kT += dt / 0.42f;
+        if (!kHit && kT >= 0.3f) {
+            kHit = true;
+            V3 f = vnorm(v3(g_fwd.x, 0, g_fwd.z));
+            bool any = false;
+            for (int i = 0; i < MAX_Z; i++) {
+                Zombie *z = &g_z[i];
+                if (!z->used || z->dead) continue;
+                V3 d = v3(z->pos.x - P.x, 0, z->pos.z - P.z);
+                float dl = vlen(d);
+                if (dl > 2.1f) continue;
+                if (dl > 0.4f && vdot(vmul(d, 1.0f / dl), f) < 0.55f) continue;
+                zombie_hit(z, PT_TORSO, v3(z->pos.x, 1.2f, z->pos.z), 2.3f, false); any = true;
+            }
+            if (any) rumble(1, 90, 0.08f);
+        }
+        if (kT >= 1.0f) kT = -1.0f;
+    }
     bool sgInterrupt = W == 1 && (sS == 2 || sS == 3) && g_w[1].mag > 0 && !pLk;
-    if (in->fire && sw < 0.05f && swT < 0 && (rl < 0 || sgInterrupt) && fcd <= 0) {
+    if (W != 2 && in->fire && sw < 0.05f && swT < 0 && (rl < 0 || sgInterrupt) && fcd <= 0) {
         if (g_w[W].mag > 0) {
             snd_stop_tag(TAG_CLIP);
             if (W == 1) { sS = 0; sFin = false; rl = -1; shoot_sg(); fcd = 0.74f; }
@@ -1611,62 +1785,353 @@ static void muzzle_flash(const Xf *g, V3 at, float size)
     gl_box(&f, v3(0, 0, 0.004f), v3(size * 0.35f, size * 0.35f, 0.004f), w, 1);
 }
 
-static void draw_ak(const Xf *g)
+/* ------------------------------------------------------------------------ */
+/*  ARMAS: helpers de modelagem (prisma extrudado, anel) + modelos do HTML  */
+/* ------------------------------------------------------------------------ */
+#define PRISM_MAX 40
+/* triangulacao por ear clipping de um poligono simples (qualquer orientacao). Retorna n de triangulos. */
+static int poly_tris(const float (*p)[2], int n, int *idx)
 {
-    const V3 M1 = hex3(0x555c66), M2 = hex3(0x79818c), MD = hex3(0x2c3036), WD = hex3(0x7a4a26), GL = hex3(0x16171a), SL = hex3(0x2b2d31), BK = hex3(0x050505);
-    gl_box(g, v3(0, 0, -0.01f), v3(0.018f, 0.026f, 0.16f), M1, 0);                 /* receptor */
-    gl_box(g, v3(0, 0.03f, -0.02f), v3(0.016f, 0.006f, 0.15f), M2, 0);             /* tampa */
-    gl_box(g, v3(0, -0.002f, 0.15f), v3(0.017f, 0.022f, 0.03f), M1, 0);
-    gl_cylz(g, v3(0, 0.016f, -0.43f), 0.0085f, 0.42f, MD, 8, 0);                   /* cano */
-    gl_cylz(g, v3(0, 0.016f, -0.65f), 0.011f, 0.035f, M1, 8, 0);                   /* freio de boca */
-    gl_box(g, v3(0, 0.035f, -0.60f), v3(0.008f, 0.016f, 0.012f), M1, 0);           /* base da massa de mira */
-    gl_box(g, v3(0, 0.054f, -0.60f), v3(0.0025f, 0.012f, 0.0025f), M2, 0);
-    gl_cylz(g, v3(0, 0.043f, -0.34f), 0.0075f, 0.30f, M2, 8, 0);                   /* tubo de gas */
-    gl_box(g, v3(0, 0.008f, -0.28f), v3(0.022f, 0.02f, 0.115f), WD, 0);            /* guarda-mao */
-    gl_box(g, v3(0, 0.034f, -0.28f), v3(0.017f, 0.007f, 0.105f), WD, 0);
-    gl_box(g, v3(0, 0.036f, -0.115f), v3(0.009f, 0.007f, 0.025f), M1, 0);          /* alca de mira */
-    gl_box(g, v3(0, -0.036f, -0.02f), v3(0.004f, 0.003f, 0.05f), MD, 0);           /* guarda-mato */
-    gl_limb(g, v3(0, -0.04f, 0.045f), v3(0, -0.13f, 0.085f), 0.034f, 0.036f, WD);  /* empunhadura */
-    gl_limb(g, v3(0, 0.004f, 0.18f), v3(0, -0.018f, 0.40f), 0.036f, 0.075f, WD);   /* coronha */
-    gl_box(g, v3(0, -0.021f, 0.405f), v3(0.019f, 0.048f, 0.006f), MD, 0);
-    gl_box(g, v3(0.0185f, 0.012f, -0.04f), v3(0.001f, 0.01f, 0.04f), BK, 0);       /* janela de ejecao */
-    gl_box(g, v3(0.022f, 0.012f, -0.01f + rec * 0.03f + gp_hdl), v3(0.006f, 0.006f, 0.014f), M2, 0);
-    if (gp_magvis) {                                                              /* carregador curvo */
-        float o = gp_magoff;
-        gl_limb(g, v3(0, -0.04f + o, -0.07f), v3(0, -0.12f + o, -0.085f), 0.03f, 0.058f, MD);
-        gl_limb(g, v3(0, -0.12f + o, -0.085f), v3(0, -0.205f + o, -0.135f), 0.03f, 0.058f, M1);
+    int v[PRISM_MAX]; float area = 0;
+    if (n < 3 || n > PRISM_MAX) return 0;
+    for (int i = 0; i < n; i++) { int j = (i + 1) % n; area += p[i][0] * p[j][1] - p[j][0] * p[i][1]; }
+    for (int i = 0; i < n; i++) v[i] = area > 0 ? i : n - 1 - i;       /* garante anti-horario */
+    int cnt = n, tri = 0;
+    while (cnt > 3) {
+        bool clipped = false;
+        for (int i = 0; i < cnt && !clipped; i++) {
+            int a = v[(i + cnt - 1) % cnt], b = v[i], c = v[(i + 1) % cnt];
+            float cr = (p[b][0] - p[a][0]) * (p[c][1] - p[a][1]) - (p[b][1] - p[a][1]) * (p[c][0] - p[a][0]);
+            if (cr <= 1e-12f) continue;
+            bool ok = true;
+            for (int j = 0; j < cnt && ok; j++) {
+                int w = v[j]; if (w == a || w == b || w == c) continue;
+                float d1 = (p[b][0] - p[a][0]) * (p[w][1] - p[a][1]) - (p[b][1] - p[a][1]) * (p[w][0] - p[a][0]);
+                float d2 = (p[c][0] - p[b][0]) * (p[w][1] - p[b][1]) - (p[c][1] - p[b][1]) * (p[w][0] - p[b][0]);
+                float d3 = (p[a][0] - p[c][0]) * (p[w][1] - p[c][1]) - (p[a][1] - p[c][1]) * (p[w][0] - p[c][0]);
+                if (d1 >= 0 && d2 >= 0 && d3 >= 0) ok = false;
+            }
+            if (!ok) continue;
+            idx[tri * 3] = a; idx[tri * 3 + 1] = b; idx[tri * 3 + 2] = c; tri++;
+            for (int k = i; k < cnt - 1; k++) v[k] = v[k + 1];
+            cnt--; clipped = true;
+        }
+        if (!clipped) break;
     }
-    /* maos */
-    gl_box(g, v3(0, -0.095f, 0.06f), v3(0.034f, 0.04f, 0.035f), GL, 0);
-    gl_limb(g, v3(0.01f, -0.10f, 0.085f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
-    V3 lh = vlerp(v3(0, -0.026f, -0.28f), v3(0, -0.12f + gp_magoff * 0.8f, -0.11f), gp_lhk);
-    gl_box(g, lh, v3(0.034f, 0.03f, 0.05f), GL, 0);
-    gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
-    muzzle_flash(g, v3(0, 0.016f, -0.70f), 0.07f);
+    if (cnt == 3) { idx[tri * 3] = v[0]; idx[tri * 3 + 1] = v[1]; idx[tri * 3 + 2] = v[2]; tri++; }
+    return tri;
 }
 
+/* poligono (x,y) no plano do quadro x, extrudado em z (centrado em z0, espessura dep) */
+static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float z0, V3 base, int mode)
+{
+    if (g_vtx > VTX_BUDGET + 6000 || n < 3 || n > PRISM_MAX) return;
+    int idx[3 * PRISM_MAX], nt = poly_tris(pt, n, idx);
+    if (nt <= 0) return;
+    float cx = 0, cy = 0, rad = 0;
+    for (int i = 0; i < n; i++) { cx += pt[i][0]; cy += pt[i][1]; }
+    cx /= n; cy /= n;
+    for (int i = 0; i < n; i++) { float dx = pt[i][0] - cx, dy = pt[i][1] - cy; float r = sqrtf(dx * dx + dy * dy); if (r > rad) rad = r; }
+    rad = (rad + dep) * x->s;
+    V3 wc = vadd(x->p, r3_app(&x->r, vmul(v3(cx, cy, z0), x->s)));
+    if (!cull_ok(x, wc, rad)) return;
+    V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
+    float hz = dep * 0.5f;
+    float area = 0;
+    for (int i = 0; i < n; i++) { int j = (i + 1) % n; area += pt[i][0] * pt[j][1] - pt[j][0] * pt[i][1]; }
+    float sg = area > 0 ? 1.0f : -1.0f;                       /* +1: anti-horario -> normal externa = (dy,-dx) */
+    /* lados */
+    bool vis[PRISM_MAX]; unsigned col[PRISM_MAX]; int nvs = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float ex = pt[j][0] - pt[i][0], ey = pt[j][1] - pt[i][1], el = sqrtf(ex * ex + ey * ey);
+        vis[i] = false;
+        if (el < 1e-7f) continue;
+        V3 nl = v3(sg * ey / el, -sg * ex / el, 0);
+        V3 nw = r3_app(&x->r, nl);
+        V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3((pt[i][0] + pt[j][0]) * 0.5f, (pt[i][1] + pt[j][1]) * 0.5f, z0), x->s)));
+        if (vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
+        vis[i] = true; nvs++;
+        col[i] = pack_rgba(mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base)), 1.0f);
+    }
+    /* tampas: so a que olha para o olho */
+    unsigned ccol[2]; bool cvis[2] = { false, false };
+    for (int k = 0; k < 2; k++) {
+        float s = k ? -1.0f : 1.0f;
+        V3 nw = r3_app(&x->r, v3(0, 0, s));
+        V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3(cx, cy, z0 + s * hz), x->s)));
+        if (vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
+        cvis[k] = true;
+        ccol[k] = pack_rgba(mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base)), 1.0f);
+    }
+    if (!nvs && !cvis[0] && !cvis[1]) return;
+    t3_mv(x);
+    if (nvs) {
+        t3_begin(TINY3D_QUADS);
+        for (int i = 0; i < n; i++) {
+            if (!vis[i]) continue;
+            int j = (i + 1) % n;
+            vtx(pt[i][0], pt[i][1], z0 - hz, col[i]); vtx(pt[j][0], pt[j][1], z0 - hz, col[i]);
+            vtx(pt[j][0], pt[j][1], z0 + hz, col[i]); vtx(pt[i][0], pt[i][1], z0 + hz, col[i]);
+        }
+        t3_end();
+        g_vtx += nvs * 4;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (!cvis[k]) continue;
+        float zz = z0 + (k ? -hz : hz);
+        t3_begin(TINY3D_TRIANGLES);
+        for (int t = 0; t < nt; t++)
+            for (int q = 0; q < 3; q++) { int id = idx[t * 3 + q]; vtx(pt[id][0], pt[id][1], zz, ccol[k]); }
+        t3_end();
+        g_vtx += nt * 3;
+    }
+}
+
+/* anel (toro achatado) no plano XY do quadro, eixo Z: raio R, meia-largura t */
+static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
+{
+    if (sides > 16) sides = 16;
+    V3 wc = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
+    if (!cull_ok(x, wc, (R + t) * x->s)) return;
+    V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
+    V3 nw = r3_app(&x->r, v3(0, 0, 1));
+    float sgn = vdot(nw, vsub(eye, wc)) >= 0 ? 1.0f : -1.0f;
+    V3 nn = vmul(nw, sgn);
+    unsigned col = pack_rgba(x->vs ? shade_view(nn, base) : shade_world(wc, nn, base), 1.0f);
+    t3_mv(x);
+    t3_begin(TINY3D_QUADS);
+    for (int i = 0; i < sides; i++) {
+        float a0 = (float)i * TAU_F / sides, a1 = (float)(i + 1) * TAU_F / sides;
+        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        float zz = c.z + sgn * t * 0.5f;
+        vtx(c.x + c0 * (R - t), c.y + s0 * (R - t), zz, col); vtx(c.x + c0 * (R + t), c.y + s0 * (R + t), zz, col);
+        vtx(c.x + c1 * (R + t), c.y + s1 * (R + t), zz, col); vtx(c.x + c1 * (R - t), c.y + s1 * (R - t), zz, col);
+    }
+    t3_end();
+    g_vtx += sides * 4;
+}
+
+/* ---- AK-47 (modelo tracado do HTML: coordenadas de imagem 1000 px = 0.9 m) ---- */
+#define AKS 0.0009f
+#define AKH (0.9f * 0.2901f)
+static inline float AX(float x) { return (x - 500.0f) * AKS; }
+static inline float AY(float y) { return (145.0f - y) * AKS; }
+static void a_box(const Xf *p, float x1, float y1, float x2, float y2, float dep, V3 c, float z, int mode)
+{
+    gl_box(p, v3(AX((x1 + x2) * 0.5f), AY((y1 + y2) * 0.5f), z), v3(fabsf(x2 - x1) * AKS * 0.5f, fabsf(y2 - y1) * AKS * 0.5f, dep * 0.5f), c, mode);
+}
+static void a_cyl(const Xf *p, float r, float x1, float x2, float y, V3 c, float z, int sides)
+{
+    Xf t = *p; xf_translate(&t, v3(AX((x1 + x2) * 0.5f), AY(y), z)); xf_rotz(&t, PI_F * 0.5f);
+    gl_cyl(&t, v3(0, 0, 0), r, r, (x2 - x1) * AKS, c, sides, true, 0);
+}
+static void a_pin(const Xf *p, float r, float x, float y, float len, V3 c, float z)
+{
+    gl_cylz(p, v3(AX(x), AY(y), z), r, len, c, 10, 0);
+}
+static void a_poly(const Xf *p, const float (*q)[2], int n, float dep, V3 c, float z)
+{
+    float pt[PRISM_MAX][2];
+    for (int i = 0; i < n && i < PRISM_MAX; i++) { pt[i][0] = AX(q[i][0]); pt[i][1] = AY(q[i][1]); }
+    gl_prism(p, (const float (*)[2])pt, n, dep, z, c, 0);
+}
+static void a_rod(const Xf *p, float x1, float y1, float x2, float y2, float th, float dep, V3 c)
+{
+    float dx = (x2 - x1) * AKS, dy = -(y2 - y1) * AKS, L = sqrtf(dx * dx + dy * dy);
+    Xf t = *p; xf_translate(&t, v3(AX((x1 + x2) * 0.5f), AY((y1 + y2) * 0.5f), 0)); xf_rotz(&t, atan2f(dy, dx));
+    gl_box(&t, v3(0, 0, 0), v3((L + th * 0.6f) * 0.5f, th * 0.5f, dep * 0.5f), c, 0);
+}
+static void a_ringx(const Xf *p, float R, float tube, float x, float y, V3 c)   /* anel com eixo ao longo de x da imagem */
+{
+    Xf t = *p; xf_translate(&t, v3(AX(x), AY(y), 0)); xf_roty(&t, PI_F * 0.5f);
+    gl_ring(&t, v3(0, 0, 0), R, tube, c, 10);
+}
+
+/* carregador curvo: tira seguindo uma curva de Bezier (como o akMagBuild do HTML) */
+static void ak_strip(const Xf *g, float o, float hw, float dep, V3 col)
+{
+    static const float Cc[3][2] = { { 127, 5 }, { 110, 105 }, { 48, 198 } };
+    float L[17][2], R[17][2], pt[34][2];
+    for (int i = 0; i <= 16; i++) {
+        float t = (float)i / 16.0f;
+        float tt[3] = { t, minf_(1.0f, t + 0.01f), maxf_(0.0f, t - 0.01f) }, P[3][2];
+        for (int k = 0; k < 3; k++) {
+            float u = tt[k], a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
+            P[k][0] = a * Cc[0][0] + b * Cc[1][0] + c * Cc[2][0]; P[k][1] = a * Cc[0][1] + b * Cc[1][1] + c * Cc[2][1];
+        }
+        float tx = P[1][0] - P[2][0], ty = P[1][1] - P[2][1], l = sqrtf(tx * tx + ty * ty);
+        float nx = -ty / l, ny = tx / l, w = hw * (1 - 0.14f * t);
+        L[i][0] = P[0][0] + nx * (o + w); L[i][1] = P[0][1] + ny * (o + w);
+        R[i][0] = P[0][0] + nx * (o - w); R[i][1] = P[0][1] + ny * (o - w);
+    }
+    for (int i = 0; i <= 16; i++) { pt[i][0] = (L[i][0] - 85.5f) * AKS; pt[i][1] = (102.5f - L[i][1]) * AKS; }
+    for (int i = 0; i <= 16; i++) { pt[17 + i][0] = (R[16 - i][0] - 85.5f) * AKS; pt[17 + i][1] = (102.5f - R[16 - i][1]) * AKS; }
+    gl_prism(g, (const float (*)[2])pt, 34, dep, 0, col, 0);
+}
+
+static void draw_ak(const Xf *g)
+{
+    const V3 M1 = hex3(0x555c66), M2 = hex3(0x79818c), M3 = hex3(0xc4cad3), MD = hex3(0x2c3036), W1 = hex3(0x2a1a0e), W2 = hex3(0x7a4a26);
+    const V3 BK = hex3(0x07080a), SL = hex3(0x2b2d31), GL = hex3(0x16171a);
+    g_nearcull = true;
+    Xf a = *g;
+    xf_translate(&a, v3(0, -0.045f, -0.27f)); xf_roty(&a, -PI_F * 0.5f);      /* akP */
+    const Xf *p = &a;
+    /* boca do cano / freio */
+    a_cyl(p, .0085f, 14, 125, 72, M2, 0, 12); a_cyl(p, .0105f, 0, 15, 72, M1, 0, 12); a_cyl(p, .0085f, 2, 5, 72, MD, 0, 12);
+    a_cyl(p, .0074f, 0.4f, 0.9f, 72, BK, 0, 10);                                /* furo do cano */
+    static const float pFS[6][2] = { {14,46},{20,20},{38,18},{46,30},{46,92},{14,92} };
+    a_poly(p, pFS, 6, .018f, M1, 0);                                            /* base da massa de mira */
+    a_box(p, 16, 22, 42, 52, .032f, M1, 0, 0); a_box(p, 27, 6, 33, 22, .004f, M3, 0, 0); a_box(p, 24, 16, 36, 20, .012f, M3, 0, 0); a_box(p, 20, 56, 44, 60, .022f, MD, 0, 0);
+    static const float pGB[4][2] = { {118,50},{162,50},{164,93},{118,93} };
+    a_poly(p, pGB, 4, .02f, M1, 0);                                             /* bloco de gas */
+    a_box(p, 122, 36, 158, 50, .016f, M2, 0, 0); a_pin(p, .0045f, 140, 70, .026f, MD, 0);
+    a_cyl(p, .0072f, 118, 372, 42, M2, 0, 10); a_box(p, 140, 31, 246, 52, .022f, M2, 0, 0);
+    for (int i = 0; i < 9; i++) a_box(p, 172 + i * 8, 33, 176 + i * 8, 50, .0235f, MD, 0, 0);
+    a_box(p, 136, 28, 146, 56, .025f, M1, 0, 0);
+    a_cyl(p, .0034f, 20, 248, 89, M3, 0, 8); a_pin(p, .005f, 248, 89, .014f, M3, 0);   /* vareta de limpeza */
+    /* guarda-maos de madeira */
+    static const float pHU[5][2] = { {246,14},{362,14},{367,21},{367,47},{246,47} };
+    static const float pHL[6][2] = { {246,48},{414,48},{420,70},{415,93},{340,98},{246,88} };
+    a_poly(p, pHU, 5, .032f, W2, 0); a_poly(p, pHL, 6, .044f, W2, 0);
+    a_box(p, 244, 12, 254, 96, .046f, M1, 0, 0); a_box(p, 404, 14, 422, 96, .046f, M1, 0, 0);
+    { static const int gx[4] = { 270, 300, 330, 360 }; for (int i = 0; i < 4; i++) a_box(p, gx[i], 52, gx[i] + 3, 90, .0455f, W1, 0, 0); }
+    for (int i = 0; i < 5; i++) a_box(p, 262 + i * 20, 22, 270 + i * 20, 40, .0335f, MD, 0, 0);   /* extra: ventilacao do guarda-maos */
+    /* receptor: placas laterais */
+    static const float akRP[11][2] = { {420,38},{440,30},{444,12},{455,9},{690,8},{708,12},{718,24},{722,93},{560,96},{428,94},{420,72} };
+    for (int s = -1; s <= 1; s += 2) {
+        float zz = s * .0165f;
+        a_poly(p, akRP, 11, .004f, M2, zz);
+        a_box(p, 428, 66, 518, 86, .0016f, MD, zz * 1.12f, 0);
+        a_box(p, 470, 30, 700, 32, .0014f, M1, zz * 1.09f, 0); a_box(p, 470, 42, 700, 44, .0014f, M1, zz * 1.09f, 0);
+        a_pin(p, .0052f, 560, 78, .0125f, M3, zz * 1.04f); a_pin(p, .0052f, 577, 76, .0125f, M3, zz * 1.04f); a_pin(p, .0052f, 622, 82, .0125f, M3, zz * 1.04f);
+        a_pin(p, .0033f, 648, 58, .0125f, M1, zz * 1.04f); a_pin(p, .0033f, 450, 50, .0125f, M1, zz * 1.04f);
+        for (int i = 0; i < 4; i++) a_pin(p, .0022f, 500 + i * 60, 90, .012f, M3, zz * 1.05f);        /* extra: rebites */
+    }
+    a_box(p, 430, 86, 718, 94, .033f, MD, 0, 0); a_box(p, 472, 40, 612, 80, .026f, BK, 0, 1);
+    a_box(p, 448, 8, 712, 13, .0165f, M2, -.00825f, 0); a_box(p, 448, 8, 472, 13, .0165f, M2, .00825f, 0); a_box(p, 612, 8, 712, 13, .0165f, M2, .00825f, 0);
+    a_box(p, 472, 10, 612, 13, .003f, M1, .0148f, 0); a_box(p, 472, 28, 712, 32, .004f, M1, .0125f, 0); a_box(p, 472, 28, 712, 32, .004f, M1, -.0125f, 0);
+    a_box(p, 440, 12, 448, 90, .034f, M1, 0, 0);
+    a_cyl(p, .0105f, 436, 486, 72, M1, 0, 12); a_cyl(p, .0078f, 486.2f, 486.6f, 72, BK, 0, 12); a_box(p, 486, 56, 560, 64, .02f, MD, 0, 0);
+    /* tampa do receptor + alca de mira */
+    static const float pTC[6][2] = { {372,8},{386,5},{440,5},{448,12},{448,46},{372,46} };
+    a_poly(p, pTC, 6, .03f, M1, 0);
+    a_box(p, 396, -2, 442, 6, .012f, M2, 0, 0); a_box(p, 412, -4, 426, 3, .005f, MD, 0, 0); a_box(p, 378, 10, 400, 22, .032f, M2, 0, 0); a_pin(p, .004f, 392, 22, .034f, M3, 0);
+    a_box(p, 418, -6, 421, -1, .0035f, BK, 0, 1);                               /* extra: entalhe da alca de mira */
+    /* coronha */
+    a_box(p, 716, 38, 746, 96, .036f, M1, 0, 0); a_box(p, 712, 8, 746, 46, .034f, M1, 0, 0);
+    static const float pST[11][2] = { {744,45},{800,43},{900,50},{978,63},{998,68},{995,150},{985,187},{960,175},{900,140},{800,108},{745,95} };
+    a_poly(p, pST, 11, .036f, W2, 0);
+    static const float pBP[6][2] = { {990,63},{1000,66},{997,150},{988,188},{980,186},{987,150} };
+    a_poly(p, pBP, 6, .038f, M1, 0);
+    for (int yy = 72; yy <= 170; yy += 14) a_box(p, 986, yy, 1000, yy + 2, .0395f, MD, 0, 0);
+    a_box(p, 756, 58, 792, 68, .016f, M2, 0, 0);
+    { Xf t = *p; xf_translate(&t, v3(AX(782), AY(82), 0)); gl_ring(&t, v3(0, 0, 0), .0085f, .0016f, M3, 10); }   /* argola */
+    /* empunhadura */
+    static const float pPG[6][2] = { {640,95},{702,95},{730,176},{714,208},{690,206},{648,128} };
+    a_poly(p, pPG, 6, .034f, W2, 0); a_box(p, 636, 92, 706, 100, .04f, M1, 0, 0); a_pin(p, .0045f, 700, 200, .037f, M3, 0);
+    a_box(p, 672, 150, 686, 153, .0355f, W1, 0, 0); a_box(p, 684, 170, 698, 173, .0355f, W1, 0, 0);
+    /* guarda-mato e gatilho */
+    a_rod(p, 566, 96, 570, 121, .004f, .007f, M1); a_rod(p, 570, 121, 606, 128, .004f, .007f, M1);
+    a_rod(p, 606, 128, 640, 124, .004f, .007f, M1); a_rod(p, 640, 124, 640, 95, .004f, .007f, M1);
+    a_rod(p, 580, 96, 572, 120, .007f, .008f, M3); a_box(p, 560, 114, 576, 120, .007f, M3, 0, 0); a_box(p, 536, 92, 566, 104, .014f, M1, 0, 0);
+    /* ferrolho/alavanca de manejo: desliza para tras ao recarregar/atirar */
+    float bb = maxf_(gp_hdl, rec * 0.05f);
+    Xf ch = *g;
+    xf_translate(&ch, v3(0, -0.045f, -0.27f + bb)); xf_roty(&ch, -PI_F * 0.5f);
+    const Xf *c = &ch;
+    a_box(c, 482, 15, 606, 52, .026f, M3, 0, 0); a_box(c, 492, 13, 600, 18, .016f, M2, 0, 0);
+    a_box(c, 500, 20, 590, 25, .0045f, MD, .0133f, 0); a_box(c, 500, 20, 590, 25, .0045f, MD, -.0133f, 0);
+    a_box(c, 482, 52, 566, 76, .018f, M3, 0, 0); a_box(c, 486, 22, 500, 50, .028f, M2, 0, 0); a_box(c, 588, 18, 606, 52, .028f, M2, 0, 0);
+    a_cyl(c, .0098f, 500, 570, 66, M2, 0, 10); a_cyl(c, .0108f, 494, 508, 66, M3, 0, 10);
+    a_box(c, 494, 58, 506, 63, .026f, M3, 0, 0); a_box(c, 494, 69, 506, 74, .026f, M3, 0, 0); a_box(c, 540, 70, 556, 78, .014f, M2, 0, 0);
+    a_cyl(c, .0055f, 372, 484, 33, M3, 0, 8); a_cyl(c, .0068f, 420, 440, 33, M3, 0, 8); a_cyl(c, .0042f, 606, 648, 32, M3, 0, 8);
+    for (int i = 0; i < 5; i++) a_ringx(c, .0072f, .0011f, 612 + i * 8.5f, 32, M2);
+    a_pin(c, .0042f, 568, 24, .06f, M3, -.03f);
+    /* carregador curvo */
+    if (gp_magvis) {
+        Xf m = *p;
+        xf_translate(&m, v3((.4767f - .5f) * 0.9f, (.5f - .646f) * AKH + gp_magoff, 0));
+        ak_strip(&m, 0, 40, .036f, MD);
+        ak_strip(&m, -16, 3, .0385f, M1); ak_strip(&m, 0, 3, .0385f, M1); ak_strip(&m, 16, 3, .0385f, M1);
+        gl_box(&m, v3((127 - 85.5f) * AKS, (102.5f - 6) * AKS, 0), v3(42 * AKS, 3.5f * AKS, .0195f), M1, 0);
+        Xf bp = m; xf_translate(&bp, v3((48 - 85.5f) * AKS, (102.5f - 199) * AKS, 0)); xf_rotz(&bp, .62f);
+        gl_box(&bp, v3(0, 0, 0), v3(38 * AKS, 4 * AKS, .02f), M2, 0);
+    }
+    /* maos (mesma tecnica do port: bracos como segmentos) */
+    gl_box(g, v3(0.012f, -0.072f, -0.108f), v3(0.034f, 0.04f, 0.035f), GL, 0);
+    gl_limb(g, v3(0.02f, -0.08f, -0.085f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
+    V3 lh = vlerp(v3(0, -0.0196f, -0.417f), v3(0, -0.083f + gp_magoff * 0.8f, -0.291f), gp_lhk);
+    gl_box(g, lh, v3(0.034f, 0.03f, 0.05f), GL, 0);
+    gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
+    muzzle_flash(g, v3(0, 0.0207f, -0.76f), 0.07f);
+}
+
+/* ---- escopeta pump (modelo do HTML) ---- */
+#define SGSY 0.0425f
+#define SGPT 0.05f
+static void s_poly(const Xf *g, const float (*q)[2], int n, float dep, float x, V3 c)
+{
+    Xf t = *g; xf_translate(&t, v3(x, 0, 0)); xf_roty(&t, -PI_F * 0.5f);
+    gl_prism(&t, q, n, dep, 0, c, 0);
+}
 static void draw_sg(const Xf *g)
 {
-    const V3 B = hex3(0x131416), B2 = hex3(0x232529), PS = hex3(0x111214), L = hex3(0x8d9197), PF = hex3(0x0c0c0e), BK = hex3(0x040405);
-    const V3 GL = hex3(0x16171a), SL = hex3(0x2b2d31), SHL = hex3(0xb3201b), BRS = hex3(0xc9a24a);
-    float pz = -0.22f + 0.05f * gp_po;
-    gl_cylz(g, v3(0, 0.012f, -0.36f), 0.0128f, 0.66f, B, 10, 0);                   /* cano */
-    gl_cylz(g, v3(0, -0.028f, -0.30f), 0.0108f, 0.46f, B2, 8, 0);                  /* tubo do carregador */
-    gl_cylz(g, v3(0, 0.012f, -0.685f), 0.0140f, 0.03f, B2, 10, 0);
-    gl_box(g, v3(0, 0.027f, -0.66f), v3(0.002f, 0.005f, 0.002f), hex3(0xf0f0f0), 1);
-    gl_box(g, v3(0, -0.012f, 0.03f), v3(0.027f, 0.034f, 0.11f), B, 0);             /* receptor */
-    gl_box(g, v3(0, 0.026f, 0.03f), v3(0.011f, 0.003f, 0.105f), L, 0);             /* trilho */
-    gl_box(g, v3(0.0275f, -0.006f, 0.03f), v3(0.001f, 0.012f, 0.04f), BK, 0);
-    gl_box(g, v3(0, -0.04f, pz), v3(0.0275f, 0.026f, 0.105f), PF, 0);              /* bomba */
-    gl_box(g, v3(0, -0.04f, pz), v3(0.0285f, 0.006f, 0.09f), B2, 0);
-    gl_box(g, v3(0, -0.075f, 0.01f), v3(0.004f, 0.003f, 0.05f), B, 0);             /* guarda-mato */
-    gl_limb(g, v3(0, 0.015f, 0.14f), v3(0, -0.04f, 0.41f), 0.04f, 0.095f, PS);     /* coronha */
-    gl_box(g, v3(0, -0.045f, 0.415f), v3(0.02f, 0.052f, 0.007f), BK, 0);
-    gl_limb(g, v3(0, -0.04f, 0.07f), v3(0, -0.14f, 0.12f), 0.034f, 0.04f, PS);     /* empunhadura */
+    const V3 B = hex3(0x16181b), B2 = hex3(0x2b2e33), PS = hex3(0x111214), L = hex3(0x8d9197), PF = hex3(0x0c0c0e), D = hex3(0x040405), RUB = hex3(0x08090a);
+    const V3 GL = hex3(0x16171a), SL = hex3(0x2b2d31), SHL = hex3(0xb3201b), BRS = hex3(0xc9a24a), WH = hex3(0xf0f0f0);
+    float po = gp_po;
+    g_nearcull = true;
+    /* cano, protetor de calor, tubo */
+    gl_cylz(g, v3(0, 0, -.37f), .0125f, .66f, B, 16, 0); gl_cylz(g, v3(0, 0, -.685f), .0138f, .03f, B2, 16, 0);
+    gl_cylz(g, v3(0, 0, -.31f), .0168f, .30f, PS, 16, 0); gl_cylz(g, v3(0, 0, -.16f), .0185f, .02f, B2, 16, 0); gl_cylz(g, v3(0, 0, -.462f), .0185f, .014f, B2, 16, 0);
+    for (int i = 0; i < 9; i++) {
+        float z = -.435f + i * .03f;
+        gl_box(g, v3(0, .0170f, z), v3(.004f, .001f, .007f), D, 1);
+        for (int k = -1; k <= 1; k += 2) {
+            Xf t = *g; xf_translate(&t, v3(k * .0129f, .0108f, z)); xf_rotz(&t, -k * .87f);
+            gl_box(&t, v3(0, 0, 0), v3(.001f, .004f, .007f), D, 1);
+        }
+    }
+    gl_cylz(g, v3(0, -.032f, -.29f), .0108f, .5f, B, 12, 0); gl_cylz(g, v3(0, -.032f, -.548f), .0128f, .022f, B2, 12, 0);
+    gl_box(g, v3(0, -.016f, -.5f), v3(.017f, .026f, .011f), B2, 0); gl_box(g, v3(0, -.064f, -.548f), v3(.003f, .007f, .006f), B2, 0);
+    /* mira frontal com aro */
+    gl_box(g, v3(0, .0225f, -.64f), v3(.006f, .01f, .015f), B2, 0); gl_box(g, v3(0, .0375f, -.64f), v3(.0015f, .005f, .0015f), B2, 0);
+    gl_box(g, v3(0, SGSY, -.64f), v3(.00275f, .00275f, .00275f), WH, 1);
+    gl_ring(g, v3(0, SGSY, -.64f), .0085f, .0022f, L, 14);
+    /* receptor + trilho */
+    gl_box(g, v3(0, -.021f, .015f), v3(.022f, .025f, .085f), B, 0); gl_cylz(g, v3(0, .0075f, .015f), .0235f, .17f, B, 16, 0);
+    gl_box(g, v3(0, .0325f, .016f), v3(.01f, .002f, .084f), B2, 0);
+    for (int i = 0; i < 11; i++) gl_box(g, v3(0, .0352f, -.065f + i * .0155f), v3(.011f, .00125f, .003f), B, 0);
+    gl_box(g, v3(0, .0365f, .075f), v3(.009f, .003f, .01f), B2, 0);
+    gl_box(g, v3(.0155f, SGSY, .075f), v3(.00175f, .01f, .006f), B2, 0); gl_box(g, v3(-.0155f, SGSY, .075f), v3(.00175f, .01f, .006f), B2, 0);
+    gl_ring(g, v3(0, SGSY, .075f), .0095f, .0025f, L, 14);
+    gl_box(g, v3(0, .027f, .098f), v3(.005f, .0025f, .006f), B2, 0); gl_box(g, v3(.0228f, .006f, 0), v3(.0015f, .013f, .049f), D, 1);
+    gl_box(g, v3(0, -.0475f, -.035f), v3(.015f, .0015f, .0225f), D, 1); gl_box(g, v3(0, -.0485f, -.06f), v3(.004f, .002f, .006f), L, 0);
+    for (int k = -1; k <= 1; k += 2) { gl_box(g, v3(k * .0222f, -.02f, .07f), v3(.001f, .0025f, .0025f), L, 0); gl_box(g, v3(k * .0222f, -.02f, -.05f), v3(.001f, .0025f, .0025f), L, 0); }
+    /* guarda-mato e gatilho */
+    static const float pTG[16][2] = { {-.012f,-.044f},{-.012f,-.075f},{-.004f,-.096f},{.014f,-.106f},{.04f,-.106f},{.062f,-.098f},{.078f,-.08f},{.082f,-.05f},
+                                     {.074f,-.052f},{.071f,-.076f},{.058f,-.092f},{.04f,-.099f},{.014f,-.099f},{0,-.09f},{-.006f,-.075f},{-.006f,-.044f} };
+    static const float pTR[4][2] = { {.016f,-.05f},{.026f,-.05f},{.031f,-.08f},{.023f,-.084f} };
+    s_poly(g, pTG, 16, .008f, 0, B); s_poly(g, pTR, 4, .005f, 0, L);
+    /* coronha (some na mira para nao tapar a visao) */
+    if (adsT < 0.55f) {
+        static const float pSt[15][2] = { {.10f,.027f},{.17f,.020f},{.28f,.006f},{.40f,-.004f},{.425f,-.012f},{.433f,-.10f},{.40f,-.108f},{.30f,-.07f},
+                                         {.22f,-.058f},{.185f,-.07f},{.178f,-.125f},{.162f,-.150f},{.128f,-.150f},{.118f,-.12f},{.105f,-.05f} };
+        static const float pBt[4][2] = { {.405f,-.006f},{.432f,-.012f},{.442f,-.105f},{.41f,-.112f} };
+        s_poly(g, pSt, 15, .04f, 0, PS); s_poly(g, pBt, 4, .043f, 0, RUB);
+    }
+    /* bomba (desliza com gp_po) */
+    float pz = SGPT * po;
+    gl_cylz(g, v3(0, -.022f, -.2175f + pz), .0295f, .185f, PF, 16, 0);
+    gl_cylz(g, v3(0, -.022f, -.3115f + pz), .0318f, .01f, B2, 16, 0); gl_cylz(g, v3(0, -.022f, -.128f + pz), .0318f, .012f, B2, 16, 0);
+    for (int i = 0; i < 5; i++) gl_cylz(g, v3(0, -.022f, -.292f + i * .03f + pz), .0306f, .008f, B, 16, 0);
+    gl_box(g, v3(.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0); gl_box(g, v3(-.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0);
+    gl_box(g, v3(.0236f, .006f, -.03f + pz), v3(.002f, .01f, .02f), L, 0);
     /* maos */
-    gl_box(g, v3(0, -0.12f, 0.10f), v3(0.034f, 0.04f, 0.035f), GL, 0);
-    gl_limb(g, v3(0.01f, -0.12f, 0.12f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
-    const V3 HFg = v3(0, -0.04f, pz), HP = v3(-0.06f, -0.26f, 0.0f), HT = v3(0, -0.09f, 0.03f);
+    gl_box(g, v3(.004f, -.097f, .135f), v3(0.034f, 0.04f, 0.035f), GL, 0);
+    gl_limb(g, v3(.014f, -.10f, .155f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
+    const V3 HFg = v3(-.004f, -.055f, -.2175f + pz), HP = v3(-0.06f, -0.26f, -0.01f), HT = v3(0, -0.10f, 0.005f);
     V3 lh = HFg;
     if (sS == 1) lh = vlerp(HFg, HP, smooth01(sT / 0.45f));
     else if (sS == 2) lh = sU < 0.5f ? vlerp(HP, HT, smooth01(sU / 0.5f)) : vlerp(HT, HP, smooth01((sU - 0.5f) / 0.5f));
@@ -1677,15 +2142,230 @@ static void draw_sg(const Xf *g)
         gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0)), v3(0.01f, 0.01f, 0.025f), SHL, 0);
         gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0.03f)), v3(0.0105f, 0.0105f, 0.01f), BRS, 0);
     }
-    muzzle_flash(g, v3(0, 0.012f, -0.72f), 0.11f);
+    muzzle_flash(g, v3(0, 0, -0.74f), 0.11f);
+}
+
+
+/* ------------------------------------------------------------------------ */
+/*  FACA tatica: ~950 poligonos gerados no init (lamina com canal, serrilha, */
+/*  guarda, cabo com aneis de couro, pomo). Cada face e testada (back-face)  */
+/*  e iluminada na hora do desenho; o recorte no plano near e automatico.    */
+/* ------------------------------------------------------------------------ */
+#define KN_MAXF 1100
+enum { KM_BLADE, KM_FULLER, KM_EDGE, KM_GUARD, KM_LEATH1, KM_LEATH2, KM_POMMEL, KM_STEEL2, KM_COUNT };
+typedef struct { float p[4][3]; float n[3]; unsigned char cnt, mat; } KFace;
+static KFace g_kf[KN_MAXF];
+static int g_nkf;
+static const unsigned KN_COL[KM_COUNT] = { 0xa4adb6, 0x727a84, 0xdde3ea, 0x3a3f46, 0x2c1d13, 0x3d2a1c, 0x5a616b, 0x2d3238 };
+
+static void kn_face(int mat, int cnt, const float *a, const float *b, const float *c, const float *d, const float *inside)
+{
+    if (g_nkf >= KN_MAXF) return;
+    KFace *f = &g_kf[g_nkf];
+    const float *q[4] = { a, b, c, d };
+    for (int i = 0; i < cnt; i++) for (int k = 0; k < 3; k++) f->p[i][k] = q[i][k];
+    V3 e1 = v3(b[0] - a[0], b[1] - a[1], b[2] - a[2]), e2 = v3(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+    if (cnt == 4) e2 = v3(d[0] - b[0], d[1] - b[1], d[2] - b[2]), e1 = v3(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+    V3 n = vcross(vsub(v3(b[0], b[1], b[2]), v3(a[0], a[1], a[2])), vsub(v3(c[0], c[1], c[2]), v3(a[0], a[1], a[2])));
+    if (cnt == 4) n = vadd(n, vcross(vsub(v3(c[0], c[1], c[2]), v3(a[0], a[1], a[2])), vsub(v3(d[0], d[1], d[2]), v3(a[0], a[1], a[2]))));
+    float l = vlen(n);
+    if (l < 1e-12f) return;                       /* face degenerada */
+    n = vmul(n, 1.0f / l);
+    V3 ctr = v3(0, 0, 0);
+    for (int i = 0; i < cnt; i++) ctr = vadd(ctr, v3(f->p[i][0], f->p[i][1], f->p[i][2]));
+    ctr = vmul(ctr, 1.0f / cnt);
+    if (vdot(n, vsub(ctr, v3(inside[0], inside[1], inside[2]))) < 0) {   /* normal sempre para fora */
+        n = vmul(n, -1.0f);
+        for (int k = 0; k < 3; k++) { float t = f->p[1][k]; f->p[1][k] = f->p[cnt - 1][k]; f->p[cnt - 1][k] = t; }
+    }
+    f->n[0] = n.x; f->n[1] = n.y; f->n[2] = n.z; f->cnt = (unsigned char)cnt; f->mat = (unsigned char)mat;
+    g_nkf++;
+    (void)e1; (void)e2;
+}
+
+/* loft: ns estacoes x nr vertices por anel; centros[] dao o interior de cada estacao */
+static void kn_loft(const float *ring, int ns, int nr, const int *mats, bool capA, bool capB, int capmat)
+{
+    for (int s = 0; s + 1 < ns; s++) {
+        const float *r0 = ring + (size_t)s * nr * 3, *r1 = ring + (size_t)(s + 1) * nr * 3;
+        float cen[3] = { 0, 0, 0 };
+        for (int i = 0; i < nr; i++) for (int k = 0; k < 3; k++) cen[k] += (r0[i * 3 + k] + r1[i * 3 + k]) / (2.0f * nr);
+        for (int i = 0; i < nr; i++) {
+            int j = (i + 1) % nr;
+            kn_face(mats ? mats[i] : capmat, 4, r0 + i * 3, r0 + j * 3, r1 + j * 3, r1 + i * 3, cen);
+        }
+    }
+    for (int e = 0; e < 2; e++) {
+        if (!(e ? capB : capA)) continue;
+        const float *r = ring + (size_t)(e ? ns - 1 : 0) * nr * 3;
+        float cen[3] = { 0, 0, 0 };
+        for (int i = 0; i < nr; i++) for (int k = 0; k < 3; k++) cen[k] += r[i * 3 + k] / nr;
+        float out[3] = { cen[0], cen[1], cen[2] + (e ? -1.0f : 1.0f) };   /* referencia "dentro" fora do corpo: normal aponta para o lado oposto */
+        float in2[3] = { cen[0], cen[1], cen[2] + (e ? -0.5f : 0.5f) };
+        (void)out;
+        for (int i = 1; i + 1 < nr; i++) kn_face(capmat, 3, r, r + i * 3, r + (i + 1) * 3, r, in2);
+    }
+}
+
+static void kn_build(void)
+{
+    g_nkf = 0;
+    /* ---- lamina: 24 estacoes, anel de 13 vertices (canal central em cada face) ---- */
+    enum { BS = 24, BR = 13 };
+    static float ring[BS * BR * 3];
+    const float z0 = -0.045f, z1 = -0.262f, T = 0.0062f;
+    int mats[BR];
+    for (int s = 0; s < BS; s++) {
+        float u = (float)s / (BS - 1), z = z0 + (z1 - z0) * u;
+        float ys = 0.0165f - (u > 0.62f ? 0.0128f * powf((u - 0.62f) / 0.38f, 1.7f) : 0.0f);
+        float ye = -0.0165f + (u > 0.45f ? 0.0205f * powf((u - 0.45f) / 0.55f, 2.0f) : 0.0f);
+        float h = ys - ye;
+        float yg = ye + h * 0.30f;                                     /* linha do bisel */
+        float tk = T * 0.5f * (1.0f - 0.45f * u);                      /* afina em direcao a ponta */
+        float fz = (u > 0.07f && u < 0.66f) ? 1.0f : 0.0f;             /* canal so no meio */
+        float fd = tk * 0.42f * fz;                                    /* profundidade do canal */
+        float y1 = ys - h * 0.12f, y2 = ys - h * 0.18f, y3 = yg + h * 0.16f, y4 = yg + h * 0.10f;
+        float pts[BR][2] = {
+            { -tk, ys }, { tk, ys }, { tk, y1 }, { tk - fd, y2 }, { tk - fd, y3 }, { tk, y4 }, { tk, yg }, { 0, ye },
+            { -tk, yg }, { -tk, y4 }, { -tk + fd, y3 }, { -tk + fd, y2 }, { -tk, y1 } };
+        for (int i = 0; i < BR; i++) { ring[(s * BR + i) * 3] = pts[i][0]; ring[(s * BR + i) * 3 + 1] = pts[i][1]; ring[(s * BR + i) * 3 + 2] = z; }
+    }
+    /* ultima estacao colapsa na ponta */
+    { float tx = 0, ty = 0; for (int i = 0; i < BR; i++) ty += ring[((BS - 1) * BR + i) * 3 + 1] / BR;
+      for (int i = 0; i < BR; i++) { ring[((BS - 1) * BR + i) * 3] = tx; ring[((BS - 1) * BR + i) * 3 + 1] = ty; } }
+    for (int i = 0; i < BR; i++) mats[i] = (i == 3 || i == 4 || i == 10 || i == 11) ? KM_FULLER : (i == 6 || i == 7 || i == 8 ? KM_EDGE : KM_BLADE);
+    kn_loft(ring, BS, BR, mats, true, false, KM_STEEL2);
+
+    /* ---- serrilha no dorso (dentes de serra) ---- */
+    for (int t = 0; t < 8; t++) {
+        float za = z0 - 0.052f - t * 0.0095f, zb = za - 0.0075f, ytop = 0.0165f, yd = 0.0165f - 0.0042f, hx = T * 0.28f;
+        float A[3] = { -hx, ytop, za }, B[3] = { hx, ytop, za }, C[3] = { hx, yd, zb }, D[3] = { -hx, yd, zb };
+        float Cn[3] = { 0, 0.012f, (za + zb) * 0.5f };
+        kn_face(KM_STEEL2, 4, A, B, C, D, Cn);
+        float E[3] = { -hx, ytop, zb }, F[3] = { hx, ytop, zb };
+        kn_face(KM_STEEL2, 4, B, F, C, C, Cn); kn_face(KM_STEEL2, 4, A, D, E, E, Cn);
+        kn_face(KM_STEEL2, 4, E, F, C, D, Cn);
+    }
+
+    /* ---- guarda: barra elíptica ao longo de x, com pontas arredondadas ---- */
+    {
+        enum { GS = 9, GR = 12 };
+        static float g[GS * GR * 3];
+        for (int s = 0; s < GS; s++) {
+            float u = (float)s / (GS - 1);
+            float x = -0.040f + 0.080f * u;
+            float tap = 1.0f - 0.55f * powf(fabsf(2 * u - 1), 3.0f);
+            if (s == 0 || s == GS - 1) tap *= 0.55f;
+            for (int i = 0; i < GR; i++) {
+                float a = (float)i * TAU_F / GR;
+                g[(s * GR + i) * 3] = x; g[(s * GR + i) * 3 + 1] = sinf(a) * 0.0095f * tap; g[(s * GR + i) * 3 + 2] = -0.040f + cosf(a) * 0.0075f * tap;
+            }
+        }
+        kn_loft(g, GS, GR, NULL, true, true, KM_GUARD);
+        /* ricasso / bloco da guarda */
+        float x0 = -0.0075f, x1 = 0.0075f, ya = -0.0125f, yb = 0.0125f, za = -0.052f, zb = -0.030f, c[3] = { 0, 0, (za + zb) * 0.5f };
+        float v[8][3] = { {x0,ya,za},{x1,ya,za},{x1,yb,za},{x0,yb,za},{x0,ya,zb},{x1,ya,zb},{x1,yb,zb},{x0,yb,zb} };
+        kn_face(KM_GUARD, 4, v[0], v[1], v[2], v[3], c); kn_face(KM_GUARD, 4, v[4], v[5], v[6], v[7], c);
+        kn_face(KM_GUARD, 4, v[0], v[1], v[5], v[4], c); kn_face(KM_GUARD, 4, v[3], v[2], v[6], v[7], c);
+        kn_face(KM_GUARD, 4, v[0], v[3], v[7], v[4], c); kn_face(KM_GUARD, 4, v[1], v[2], v[6], v[5], c);
+    }
+
+    /* ---- cabo: oval, aneis de couro alternados (perfil ondulado) ---- */
+    {
+        enum { HS = 31, HR = 12 };
+        static float h[HS * HR * 3];
+        int hm[HR];
+        for (int s = 0; s < HS; s++) {
+            float u = (float)s / (HS - 1), z = -0.030f + 0.138f * u;
+            float ring_mod = (s % 2) ? 1.0f : 0.90f;                          /* aneis */
+            float swell = 1.0f + 0.10f * sinf(u * PI_F);                       /* barriga do cabo */
+            float rx = 0.0125f * swell * ring_mod, ry = 0.0155f * swell * ring_mod;
+            for (int i = 0; i < HR; i++) {
+                float a = (float)i * TAU_F / HR;
+                h[(s * HR + i) * 3] = cosf(a) * rx; h[(s * HR + i) * 3 + 1] = sinf(a) * ry; h[(s * HR + i) * 3 + 2] = z;
+            }
+        }
+        for (int i = 0; i < HR; i++) hm[i] = (i % 2) ? KM_LEATH2 : KM_LEATH1;
+        kn_loft(h, HS, HR, hm, true, false, KM_LEATH1);
+    }
+    /* ---- pomo de aco com furo de cordao ---- */
+    {
+        enum { PS = 8, PR = 12 };
+        static float p[PS * PR * 3];
+        static const float prof[PS][2] = { {.0110f,0}, {.0128f,.003f}, {.0138f,.008f}, {.0136f,.014f}, {.0125f,.019f}, {.0100f,.0235f}, {.0065f,.0265f}, {.0020f,.0275f} };
+        for (int s = 0; s < PS; s++)
+            for (int i = 0; i < PR; i++) {
+                float a = (float)i * TAU_F / PR;
+                p[(s * PR + i) * 3] = cosf(a) * prof[s][0]; p[(s * PR + i) * 3 + 1] = sinf(a) * prof[s][0] * 1.2f; p[(s * PR + i) * 3 + 2] = 0.108f + prof[s][1];
+            }
+        kn_loft(p, PS, PR, NULL, false, true, KM_POMMEL);
+        /* argola do cordao: anel de 8 segmentos x 4 lados */
+        enum { RS = 9, RR = 4 };
+        static float rg[RS * RR * 3];
+        for (int s = 0; s < RS; s++) {
+            float a = (float)s * TAU_F / (RS - 1);
+            float cx = 0, cy = -0.0125f + cosf(a) * 0.0055f, cz = 0.126f + sinf(a) * 0.0055f;
+            for (int i = 0; i < RR; i++) {
+                float b = (float)i * TAU_F / RR;
+                rg[(s * RR + i) * 3] = cosf(b) * 0.0016f; rg[(s * RR + i) * 3 + 1] = cy + sinf(b) * 0.0016f * cosf(a); rg[(s * RR + i) * 3 + 2] = cz + sinf(b) * 0.0016f * sinf(a);
+            }
+        }
+        kn_loft(rg, RS, RR, NULL, false, false, KM_STEEL2);
+    }
+}
+
+/* desenha a faca no quadro x (origem = centro da guarda) */
+static void kn_draw(const Xf *x)
+{
+    if (!g_nkf) kn_build();
+    V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
+    tiny3d_SetMatrixModelView((MATRIX *)&x->m); g_cx = x;
+    unsigned col[KN_MAXF]; unsigned char vis[KN_MAXF]; int nq = 0, nt = 0;
+    for (int i = 0; i < g_nkf; i++) {
+        const KFace *f = &g_kf[i];
+        V3 c = v3(0, 0, 0);
+        for (int k = 0; k < f->cnt; k++) c = vadd(c, v3(f->p[k][0], f->p[k][1], f->p[k][2]));
+        c = vmul(c, 1.0f / f->cnt);
+        V3 nw = r3_app(&x->r, v3(f->n[0], f->n[1], f->n[2]));
+        V3 fw = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
+        vis[i] = vdot(nw, vsub(eye, fw)) > 0.0f;
+        if (!vis[i]) continue;
+        unsigned cc = KN_COL[f->mat];
+        V3 base = v3((float)((cc >> 16) & 255) / 255.0f, (float)((cc >> 8) & 255) / 255.0f, (float)(cc & 255) / 255.0f);
+        col[i] = pack_rgba(f->mat == KM_EDGE ? vmul(shade_view(nw, base), 1.12f) : shade_view(nw, base), 1.0f);
+        if (f->cnt == 4) nq++; else nt++;
+    }
+    if (nq) {
+        t3_begin(TINY3D_QUADS);
+        for (int i = 0; i < g_nkf; i++) if (vis[i] && g_kf[i].cnt == 4)
+            for (int k = 0; k < 4; k++) vtx(g_kf[i].p[k][0], g_kf[i].p[k][1], g_kf[i].p[k][2], col[i]);
+        t3_end(); g_vtx += nq * 4;
+    }
+    if (nt) {
+        t3_begin(TINY3D_TRIANGLES);
+        for (int i = 0; i < g_nkf; i++) if (vis[i] && g_kf[i].cnt == 3)
+            for (int k = 0; k < 3; k++) vtx(g_kf[i].p[k][0], g_kf[i].p[k][1], g_kf[i].p[k][2], col[i]);
+        t3_end(); g_vtx += nt * 3;
+    }
 }
 
 static void draw_gun(void)
 {
+    g_vtx = 0;                                   /* a arma tem orcamento proprio (modelo detalhado) */
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
-    if (W == 0) draw_ak(&g); else draw_sg(&g);
+    g_nearcull = true;
+    if (W == 0) draw_ak(&g); else if (W == 1) draw_sg(&g);
+    else {
+        kn_draw(&g);
+        /* mao fechada no cabo + antebraco */
+        const V3 skin = { 0.74f, 0.55f, 0.43f }, slv = { 0.17f, 0.20f, 0.16f };
+        gl_box(&g, v3(0, -0.002f, 0.062f), v3(0.019f, 0.022f, 0.036f), skin, 0);
+        gl_box(&g, v3(0, 0.004f, 0.120f), v3(0.021f, 0.024f, 0.050f), slv, 0);
+        gl_box(&g, v3(0, 0.010f, 0.200f), v3(0.025f, 0.027f, 0.060f), slv, 0);
+    }
+    g_nearcull = false; g_t3buf = false;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1922,9 +2602,9 @@ static const unsigned char FONT8[224*8] = {
 
 static void rect_g(float x, float y, float w, float h, unsigned ctl, unsigned ctr, unsigned cbr, unsigned cbl)
 {
-    tiny3d_SetPolygon(TINY3D_QUADS);
+    t3_begin(TINY3D_QUADS);
     vtx(x, y, 0, ctl); vtx(x + w, y, 0, ctr); vtx(x + w, y + h, 0, cbr); vtx(x, y + h, 0, cbl);
-    tiny3d_End();
+    t3_end();
 }
 static void rect2d(float x, float y, float w, float h, unsigned c) { rect_g(x, y, w, h, c, c, c, c); }
 
@@ -2011,8 +2691,8 @@ static void hud_play(void)
     text(22, 14, 30, 36, COL_RED, b);
     snprintf(b, sizeof b, "%d", P.pts);
     text(24, 58, 20, 24, COL_TXT, b);
-    snprintf(b, sizeof b, "%d / %d", g_w[W].mag, g_w[W].res);
-    text_r(826, 14, 26, 32, g_w[W].mag == 0 ? COL_RED : COL_TXT, b);
+    if (W == 2) snprintf(b, sizeof b, "--"); else snprintf(b, sizeof b, "%d / %d", g_w[W].mag, g_w[W].res);
+    text_r(826, 14, 26, 32, (W != 2 && g_w[W].mag == 0) ? COL_RED : COL_TXT, b);
     text_r(826, 52, 16, 20, 0xc9c2a8ffu, WNAME[W]);
     if (!g_torch) text_r(826, 78, 12, 16, 0x9a9684ffu, "LANTERNA OFF");
     if (g_msgT > 0) {
@@ -2123,6 +2803,7 @@ static void render_frame(void)
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_world(view);
+    draw_shadows(view);
     zombies_draw(view);
     fx_draw(view);
     if (g_state != ST_TITLE) draw_gun();
@@ -2141,6 +2822,7 @@ int main(int argc, char *argv[])
     ioPadInit(7);
     audio_start(argv && argv[0] ? argv[0] : NULL);
     font_init();
+    shadow_init();
     world_init();
     game_reset();
     g_state = ST_TITLE;

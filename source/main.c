@@ -1970,6 +1970,82 @@ static void ak_strip(const Xf *g, float o, float hw, float dep, V3 col)
     gl_prism(g, (const float (*)[2])pt, 34, dep, 0, col, 0);
 }
 
+/* ------------------------------------------------------------------------ */
+/*  AK-47 TEXTURIZADA (modelo do usuario): ak_data.h traz 3 pecas (base,     */
+/*  pente, ferrolho) com UV + normais e duas texturas 256x256 (metal/madeira) */
+/*  Se o arquivo nao existir, o jogo usa a AK feita em codigo (draw_ak).     */
+/* ------------------------------------------------------------------------ */
+#if defined(__has_include)
+# if __has_include("ak_data.h")
+#  include "ak_data.h"
+#  define HAVE_AKTEX 1
+# endif
+#endif
+#ifdef HAVE_AKTEX
+static unsigned *g_akt[2]; static unsigned g_akoff[2]; static bool g_akt_ok;
+static void aktex_init(void)
+{
+    for (int i = 0; i < 2; i++) {
+        g_akt[i] = (unsigned *)tiny3d_AllocTexture(256 * 256 * 4);
+        if (!g_akt[i]) return;
+        g_akoff[i] = tiny3d_TextureOffset(g_akt[i]);
+        memcpy(g_akt[i], i ? AK_TEX_WOOD : AK_TEX_METAL, 256 * 256 * 4);
+    }
+    g_akt_ok = true;
+}
+typedef struct { float x, y, z, u, v; unsigned c; } TMV;
+/* desenha n triangulos (8 floats por vertice: pos, uv, normal) com recorte no plano near */
+static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
+{
+    if (n <= 0) return;
+    t3_mv(x);
+    bool open = false;
+    for (int t = first; t < first + n; t++) {
+        const float *f = vt + (size_t)t * 24;
+        V3 pw[3];
+        for (int k = 0; k < 3; k++) pw[k] = vadd(x->p, r3_app(&x->r, vmul(v3(f[k * 8], f[k * 8 + 1], f[k * 8 + 2]), x->s)));
+        V3 gn = vcross(vsub(pw[1], pw[0]), vsub(pw[2], pw[0]));
+        if (vdot(gn, vsub(v3(0, 0, 0), pw[0])) <= 0.0f) continue;            /* costas */
+        TMV in[3]; float d[3];
+        for (int k = 0; k < 3; k++) {
+            const float *q = f + k * 8;
+            V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
+            in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
+            in[k].c = pack_rgba(shade_view(nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
+            d[k] = -pw[k].z;
+        }
+        TMV out[4]; int m = 0;
+        for (int k = 0; k < 3; k++) {
+            int j = (k + 1) % 3;
+            bool ia = d[k] >= NEAR_D, ib = d[j] >= NEAR_D;
+            if (ia) out[m++] = in[k];
+            if (ia != ib) {
+                float u = (NEAR_D - d[k]) / (d[j] - d[k]);
+                TMV o = in[k];
+                o.x += (in[j].x - in[k].x) * u; o.y += (in[j].y - in[k].y) * u; o.z += (in[j].z - in[k].z) * u;
+                o.u += (in[j].u - in[k].u) * u; o.v += (in[j].v - in[k].v) * u;
+                out[m++] = o;
+            }
+        }
+        if (m < 3) continue;
+        if (!open) {
+            tiny3d_SetTextureWrap(0, g_akoff[tex], 256, 256, 256 * 4, TINY3D_TEX_FORMAT_A8R8G8B8, TEXTWRAP_REPEAT, TEXTWRAP_REPEAT, TEXTURE_LINEAR);
+            tiny3d_SetPolygon(TINY3D_TRIANGLES); open = true;
+        }
+        for (int k = 1; k + 1 < m; k++) {
+            const TMV *tri[3] = { &out[0], &out[k], &out[k + 1] };
+            for (int e = 0; e < 3; e++) {
+                tiny3d_VertexPos(tri[e]->x, tri[e]->y, tri[e]->z);
+                tiny3d_VertexColor(tri[e]->c);
+                tiny3d_VertexTexture(tri[e]->u, tri[e]->v);
+            }
+            g_vtx += 3;
+        }
+    }
+    if (open) tiny3d_End();
+}
+#endif
+
 static void draw_ak(const Xf *g)
 {
     const V3 M1 = hex3(0x555c66), M2 = hex3(0x79818c), M3 = hex3(0xc4cad3), MD = hex3(0x2c3036), W1 = hex3(0x2a1a0e), W2 = hex3(0x7a4a26);
@@ -2067,6 +2143,25 @@ static void draw_ak(const Xf *g)
     gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
     muzzle_flash(g, v3(0, 0.0207f, -0.76f), 0.07f);
 }
+
+#ifdef HAVE_AKTEX
+static void draw_ak_tex(const Xf *g)
+{
+    const V3 SL = hex3(0x2b2d31), GL = hex3(0x16171a);
+    g_nearcull = true;
+    tm_draw(g, AKB_V, 0, AKB_N0, 0);                       /* corpo: metal */
+    tm_draw(g, AKB_V, AKB_N0, AKB_N1, 1);                  /* coronha, guarda-maos e empunhadura: madeira */
+    if (gp_magvis) { Xf m = *g; xf_translate(&m, v3(0, gp_magoff, 0)); tm_draw(&m, AKM_V, 0, AKM_N0, 0); }
+    { float bb = maxf_(gp_hdl, rec * 0.05f); Xf c = *g; xf_translate(&c, v3(0, 0, bb)); tm_draw(&c, AKK_V, 0, AKK_N0, 0); }
+    /* maos */
+    gl_box(g, v3(0.0f, -0.052f, -0.145f), v3(0.034f, 0.04f, 0.03f), GL, 0);
+    gl_limb(g, v3(0.02f, -0.085f, -0.12f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
+    V3 lh = vlerp(v3(0, -0.0196f, -0.417f), v3(0, -0.083f + gp_magoff * 0.8f, -0.291f), gp_lhk);
+    gl_box(g, lh, v3(0.034f, 0.03f, 0.05f), GL, 0);
+    gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
+    muzzle_flash(g, v3(0, 0.0207f, -0.76f), 0.07f);
+}
+#endif
 
 /* ---- escopeta pump (modelo do HTML) ---- */
 #define SGSY 0.0425f
@@ -2356,6 +2451,10 @@ static void draw_gun(void)
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
     g_nearcull = true;
+#ifdef HAVE_AKTEX
+    if (W == 0 && g_akt_ok) draw_ak_tex(&g);
+    else
+#endif
     if (W == 0) draw_ak(&g); else if (W == 1) draw_sg(&g);
     else {
         kn_draw(&g);
@@ -2823,6 +2922,9 @@ int main(int argc, char *argv[])
     audio_start(argv && argv[0] ? argv[0] : NULL);
     font_init();
     shadow_init();
+#ifdef HAVE_AKTEX
+    aktex_init();
+#endif
     world_init();
     game_reset();
     g_state = ST_TITLE;

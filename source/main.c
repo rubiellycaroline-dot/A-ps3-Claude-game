@@ -1438,13 +1438,18 @@ static float look_curve(float v) { float a = powf(fabsf(v), 1.5f); return v < 0 
 static void pad_poll(Input *in)
 {
     static padInfo pinfo; static padData pdata; static unsigned prev = 0;
+    static Input last;                    /* ultimo estado lido: botoes segurados continuam segurados */
     memset(in, 0, sizeof *in);
     ioPadGetInfo(&pinfo);
     for (int i = 0; i < MAX_PADS; i++) {
         if (!pinfo.status[i]) continue;
         g_pad_port = i;
         ioPadGetData(i, &pdata);
-        if (pdata.len <= 0) break;
+        if (pdata.len <= 0) {             /* sem dado novo neste quadro: mantem o que estava segurado (mira, tiro, analogicos) */
+            *in = last;
+            in->reload = in->swap = in->buy = in->start = in->torch = false;
+            return;
+        }
         unsigned m = 0;
         if (pdata.BTN_SQUARE)   m |= 1u;
         if (pdata.BTN_TRIANGLE) m |= 2u;
@@ -1464,8 +1469,10 @@ static void pad_poll(Input *in)
             in->ly = pdata.BTN_UP ? 1.0f : (pdata.BTN_DOWN ? -1.0f : 0.0f);
         in->rx = look_curve(stick_axis(pdata.ANA_R_H));
         in->ry = look_curve(-stick_axis(pdata.ANA_R_V));
-        break;
+        last = *in;
+        return;
     }
+    memset(&last, 0, sizeof last);        /* nenhum controle ligado */
 }
 
 /* ------------------------------------------------------------------------ */

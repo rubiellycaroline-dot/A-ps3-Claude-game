@@ -1052,6 +1052,8 @@ static Player P;
 static int g_kills, g_wave, g_toSpawn, g_best;
 static float g_spawnT, g_brk, g_hurtV, g_shake, g_hitmark;
 static char g_msg[48]; static float g_msgT;
+static float g_round_banner_t = 999.0f;
+static int g_round_banner_num = 0;
 
 static void set_msg(const char *s, float t) { snprintf(g_msg, sizeof g_msg, "%s", s); g_msgT = t; }
 
@@ -13739,8 +13741,6 @@ static const unsigned int ROUND_DIGIT_ATLAS[256 * 256] = {
 
 static unsigned *g_round_tex;
 static unsigned g_round_texoff;
-static float g_round_banner_t = 999.0f;
-static int g_round_banner_num = 0;
 static void round_font_init(void)
 {
     g_round_tex = (unsigned *)tiny3d_AllocTexture(256 * 256 * 4);

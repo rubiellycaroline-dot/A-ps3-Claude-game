@@ -448,9 +448,13 @@ static const signed char FV[6][4][3] = {
 /* ---- camada de desenho com recorte no plano near (o Tiny3D nao recorta) ----
    Fora do modo g_nearcull tudo passa direto. Em g_nearcull (armas/maos, espaco da camera) os
    poligonos vao para um buffer e, no t3_end(), sao recortados em depth >= NEAR_D. */
-#define NEAR_D 0.06f
-typedef struct { float x, y, z; unsigned c; } T3V;
+#define NEAR_D 0.06f         /* plano near da arma/maos (espaco da camera) */
+#define WNEAR_D 0.12f        /* plano near do mundo */
+#define WSIDE_K 2.5f         /* guard band: |x|,|y| <= K*profundidade/zoom (limita as coordenadas de tela) */
+typedef struct { float x, y, z; unsigned c; float cx, cy, cz; } T3V;
 static bool g_nearcull;
+static bool g_wclip;          /* objeto de MUNDO perto da camera / grande: recortar no t3_end() */
+static float g_t3zoom = 1.0f; /* zoom da view atual (render_frame atualiza) */
 static const Xf *g_cx;
 static bool g_t3buf;
 static int g_t3type, g_t3n;
@@ -458,7 +462,7 @@ static T3V g_t3v[8192];
 static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
 static void t3_begin(type_polygon t)
 {
-    g_t3buf = g_nearcull && g_cx && g_cx->vs && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
+    g_t3buf = (g_wclip || (g_nearcull && g_cx && g_cx->vs)) && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
     if (g_t3buf) { g_t3type = (int)t; g_t3n = 0; } else tiny3d_SetPolygon(t);
 }
 static inline void vtx(float x, float y, float z, unsigned rgba)
@@ -467,30 +471,68 @@ static inline void vtx(float x, float y, float z, unsigned rgba)
     tiny3d_VertexPos(x, y, z);
     tiny3d_VertexColor(rgba);
 }
-static float t3_depth(const T3V *v)
+/* vertice -> espaco da camera: cx,cy = lateral/vertical, cz = profundidade (>0 = na frente) */
+static void t3_cs(T3V *v, V3 rt, V3 up)
 {
     V3 w = r3_app(&g_cx->r, vmul(v3(v->x, v->y, v->z), g_cx->s));
-    return -(g_cx->p.z + w.z);
+    if (g_cx->vs) { v->cx = g_cx->p.x + w.x; v->cy = g_cx->p.y + w.y; v->cz = -(g_cx->p.z + w.z); }
+    else { V3 d = vsub(vadd(g_cx->p, w), g_cam); v->cx = vdot(d, rt); v->cy = vdot(d, up); v->cz = vdot(d, g_fwd); }
+}
+/* distancia assinada (>=0 = dentro) ao plano p: 0 near, 1/2 = esq/dir, 3/4 = baixo/cima */
+static float t3_pd(const T3V *v, int p, float nd)
+{
+    switch (p) {
+    case 0:  return v->cz - nd;
+    case 1:  return WSIDE_K * v->cz - v->cx * g_t3zoom;
+    case 2:  return WSIDE_K * v->cz + v->cx * g_t3zoom;
+    case 3:  return WSIDE_K * v->cz - v->cy * g_t3zoom;
+    default: return WSIDE_K * v->cz + v->cy * g_t3zoom;
+    }
+}
+/* Sutherland-Hodgman num poligono convexo; devolve o n de vertices (0 = descartado) */
+static int t3_clip(const T3V *src, int n, T3V *dst, int np, float nd)
+{
+    T3V A[12], B[12];
+    int na = n;
+    for (int i = 0; i < n; i++) A[i] = src[i];
+    for (int p = 0; p < np; p++) {
+        int nb = 0;
+        for (int i = 0; i < na; i++) {
+            const T3V *a = &A[i], *b = &A[(i + 1) % na];
+            float da = t3_pd(a, p, nd), db = t3_pd(b, p, nd);
+            if (da >= 0.0f) B[nb++] = *a;
+            if ((da >= 0.0f) != (db >= 0.0f)) {
+                float t = da / (da - db);
+                T3V m;
+                m.x = a->x + (b->x - a->x) * t; m.y = a->y + (b->y - a->y) * t; m.z = a->z + (b->z - a->z) * t;
+                m.cx = a->cx + (b->cx - a->cx) * t; m.cy = a->cy + (b->cy - a->cy) * t; m.cz = a->cz + (b->cz - a->cz) * t;
+                m.c = a->c;
+                B[nb++] = m;
+            }
+        }
+        na = nb;
+        if (na < 3) return 0;
+        for (int i = 0; i < na; i++) A[i] = B[i];
+    }
+    for (int i = 0; i < na; i++) dst[i] = A[i];
+    return na;
 }
 static int t3_end(void)
 {
     if (!g_t3buf) return tiny3d_End();
     g_t3buf = false;
-    int per = g_t3type == (int)TINY3D_QUADS ? 4 : 3;
+    const bool vs = g_cx->vs;
+    const int per = g_t3type == (int)TINY3D_QUADS ? 4 : 3;
+    const int np = vs ? 1 : 5;                      /* arma: so o near; mundo: near + 4 bordas */
+    const float nd = vs ? NEAR_D : WNEAR_D;
+    V3 rt = vcross(g_fwd, v3(0, 1, 0));
+    { float l = vlen(rt); rt = l > 1e-4f ? vmul(rt, 1.0f / l) : v3(1, 0, 0); }
+    V3 up = vcross(rt, g_fwd);
     bool open = false;
     for (int i = 0; i + per <= g_t3n; i += per) {
-        T3V out[8]; int m = 0;
-        for (int k = 0; k < per; k++) {
-            const T3V *a = &g_t3v[i + k], *b = &g_t3v[i + (k + 1) % per];
-            float da = t3_depth(a), db = t3_depth(b);
-            bool ia = da >= NEAR_D, ib = db >= NEAR_D;
-            if (ia) out[m++] = *a;
-            if (ia != ib) {
-                float t = (NEAR_D - da) / (db - da);
-                T3V n = *a; n.x = a->x + (b->x - a->x) * t; n.y = a->y + (b->y - a->y) * t; n.z = a->z + (b->z - a->z) * t;
-                out[m++] = n;
-            }
-        }
+        T3V in[4], out[12];
+        for (int k = 0; k < per; k++) { in[k] = g_t3v[i + k]; t3_cs(&in[k], rt, up); }
+        int m = t3_clip(in, per, out, np, nd);
         if (m < 3) continue;
         if (!open) { tiny3d_SetPolygon(TINY3D_TRIANGLES); open = true; }
         for (int k = 1; k + 1 < m; k++) {
@@ -502,6 +544,15 @@ static int t3_end(void)
     if (open) tiny3d_End();
     g_t3n = 0;
     return 0;
+}
+/* marca um objeto de mundo p/ recorte quando ele passa perto do plano near ou e grande
+   (vertices atras/colados na camera esticam o poligono no RSX) */
+static void wclip_set(const Xf *x, V3 wc, float rad)
+{
+    g_wclip = false;
+    if (x->vs) return;
+    float dz = vdot(vsub(wc, g_cam), g_fwd);
+    g_wclip = (dz - rad < 1.0f) || rad > 1.5f;
 }
 
 /* retorna false se o objeto esta atras da camera / longe demais */
@@ -535,6 +586,7 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
         col[f] = pack_rgba(cc, 1.0f);
     }
     if (!nv) return;
+    wclip_set(x, wc, vlen(h) * x->s);
     t3_mv(x);
     t3_begin(TINY3D_QUADS);
     for (int f = 0; f < 6; f++) {
@@ -543,6 +595,7 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
             vtx(c.x + FV[f][k][0] * h.x, c.y + FV[f][k][1] * h.y, c.z + FV[f][k][2] * h.z, col[f]);
     }
     t3_end();
+    g_wclip = false;
     g_vtx += nv * 4;
 }
 
@@ -581,6 +634,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         if (vbot) { V3 nb = vmul(nt, -1.0f); cbot = pack_rgba(mode ? base : (x->vs ? shade_view(nb, base) : shade_world(fb, nb, base)), 1.0f); }
     }
     if (!nv && !vtop && !vbot) return;
+    wclip_set(x, wc, rr);
     t3_mv(x);
     if (nv) {
         t3_begin(TINY3D_QUADS);
@@ -615,6 +669,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         }
         t3_end();
     }
+    g_wclip = false;
 }
 
 /* cilindro deitado ao longo de Z (canos das armas) */
@@ -1602,15 +1657,15 @@ static void sg_pellets(void)
 static void m87_update(float dt)
 {
     if (lvT >= 0) {                                    /* alavanca: desce (ejeta) e sobe (chama a proxima) */
-        float o = lvT; lvT += dt / 0.95f;
-        if (o < 0.20f && lvT >= 0.20f) SFX(SND_SG_PB, 0.9f);
-        if (!lvEj && lvT >= 0.30f) {
+        float o = lvT; lvT += dt / 1.05f;
+        if (o < 0.05f && lvT >= 0.05f) SFX(SND_SG_PB, 0.9f);
+        if (!lvEj && lvT >= 0.26f) {
             lvEj = true; SFX(SND_SG_SHELL, 0.8f);
             V3 rt = vnorm(vcross(g_fwd, v3(0, 1, 0)));
             V3 p = vadd(g_cam, vadd(vmul(rt, 0.16f), vadd(vmul(g_fwd, 0.45f), v3(0, -0.12f, 0))));
             fx_burst(p, 2, hex3(0xd9a441), 1.6f, 0.025f);
         }
-        if (o < 0.62f && lvT >= 0.62f) SFX(SND_SG_PF, 0.95f);
+        if (o < 0.76f && lvT >= 0.76f) SFX(SND_SG_PF, 0.95f);
         if (lvT >= 1.0f) lvT = -1.0f;
     }
     if (mS == 1) { mT += dt; if (mT >= 0.45f) { mT = 0; mU = 0; mLd = false; mS = 2; } }
@@ -1629,7 +1684,7 @@ static void m87_update(float dt)
 static float m87_lever(void)
 {
     if (lvT < 0) return 0.0f;
-    return smooth01(lvT / 0.30f) * (1.0f - smooth01((lvT - 0.55f) / 0.35f));
+    return smooth01(lvT / 0.24f) * (1.0f - smooth01((lvT - 0.50f) / 0.34f));   /* abre .0-.24, aberta ate .50, fecha ate .84 */
 }
 
 static void shotgun_update(float dt)
@@ -1686,9 +1741,9 @@ static void gun_pose(float dt)
         float dn = mdn, lv = m87_lever();
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
         gp_x = lerpf(0.12f, 0.0f, a) + cosf(bob * 0.5f) * 0.01f * mvN * (1 - a) - 0.05f * dn;
-        gp_y = lerpf(-0.165f, -0.0425f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + brth * 0.003f + sgR * 0.02f + 0.05f * dn - 0.012f * lv;
-        gp_z = -0.25f + a * 0.33f + sgR * 0.09f - 0.08f * dn;
-        gp_rx = brth * 0.004f + sgR * 0.24f + 0.5f * dn + 0.06f * lv; gp_ry = 0.035f * (1 - a) + 0.2f * dn; gp_rz = -0.9f * dn;
+        gp_y = lerpf(-0.165f, -0.0425f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + brth * 0.003f + sgR * 0.02f + 0.05f * dn - 0.025f * lv;
+        gp_z = -0.25f + a * 0.33f + sgR * 0.09f - 0.08f * dn + 0.03f * lv;
+        gp_rx = brth * 0.004f + sgR * 0.24f + 0.5f * dn + 0.11f * lv; gp_ry = 0.035f * (1 - a) + 0.2f * dn; gp_rz = -0.9f * dn;
     } else if (W == 3) {
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
         float k = kT, sl = 0, st = 0;
@@ -1952,6 +2007,7 @@ static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float 
         ccol[k] = pack_rgba(mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base)), 1.0f);
     }
     if (!nvs && !cvis[0] && !cvis[1]) return;
+    wclip_set(x, wc, rad);
     t3_mv(x);
     if (nvs) {
         t3_begin(TINY3D_QUADS);
@@ -1973,6 +2029,7 @@ static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float 
         t3_end();
         g_vtx += nt * 3;
     }
+    g_wclip = false;
 }
 
 /* anel (toro achatado) no plano XY do quadro, eixo Z: raio R, meia-largura t */
@@ -1986,6 +2043,7 @@ static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
     float sgn = vdot(nw, vsub(eye, wc)) >= 0 ? 1.0f : -1.0f;
     V3 nn = vmul(nw, sgn);
     unsigned col = pack_rgba(x->vs ? shade_view(nn, base) : shade_world(wc, nn, base), 1.0f);
+    wclip_set(x, wc, (R + t) * x->s);
     t3_mv(x);
     t3_begin(TINY3D_QUADS);
     for (int i = 0; i < sides; i++) {
@@ -1996,6 +2054,7 @@ static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
         vtx(c.x + c1 * (R + t), c.y + s1 * (R + t), zz, col); vtx(c.x + c1 * (R - t), c.y + s1 * (R - t), zz, col);
     }
     t3_end();
+    g_wclip = false;
     g_vtx += sides * 4;
 }
 
@@ -2278,13 +2337,34 @@ static void draw_ak_tex(const Xf *g)
 #endif
 
 #ifdef HAVE_M87
+/* A alavanca gira em volta do pino que fica na PONTA DE CIMA dela (junto do receptor); a argola
+   (onde a mao segura) e a parte mais baixa. Os dois pontos saem da propria malha MVL. */
+static bool g_lvOk; static float g_lvY, g_lvZ, g_lpY, g_lpZ;
+static void m87_lever_pts(void)
+{
+    if (g_lvOk) return;
+    g_lvOk = true;
+    g_lvY = M87_LEV_Y; g_lvZ = M87_LEV_Z; g_lpY = -0.16f; g_lpZ = 0.064f;       /* reserva: valores antigos */
+    const int nv = 3 * MVL_N0;
+    float ymax = -1e9f, ymin = 1e9f;
+    for (int i = 0; i < nv; i++) { float y = MVL_V[i * 8 + 1]; ymax = maxf_(ymax, y); ymin = minf_(ymin, y); }
+    float ty = 0, tz = 0, by = 0, bz = 0; int tn = 0, bn = 0;
+    for (int i = 0; i < nv; i++) {
+        float y = MVL_V[i * 8 + 1], z = MVL_V[i * 8 + 2];
+        if (y > ymax - 0.012f) { ty += y; tz += z; tn++; }
+        if (y < ymin + 0.025f) { by += y; bz += z; bn++; }
+    }
+    if (tn > 0) { g_lvY = ty / tn; g_lvZ = tz / tn; }
+    if (bn > 0) { g_lpY = by / bn + 0.02f; g_lpZ = bz / bn; }
+}
 static void draw_m87(const Xf *g)
 {
+    m87_lever_pts();
     const V3 SL = hex3(0x2b2d31), GL = hex3(0x16171a), BR = hex3(0xd9a441);
     g_nearcull = true;
     float lev = m87_lever();
     float elk = 0.0f;
-    if (lvT >= 0) elk = smooth01((lvT - 0.12f) / 0.2f) * (1.0f - smooth01((lvT - 0.62f) / 0.25f));
+    if (lvT >= 0) elk = smooth01((lvT - 0.10f) / 0.16f) * (1.0f - smooth01((lvT - 0.58f) / 0.22f));
     tm_draw(g, MVB_V, 0, MVB_N0, 0);                       /* corpo e cano: metal */
     tm_draw(g, MVB_V, MVB_N0, MVB_N1, 1);                  /* coronha e guarda-maos: madeira */
     {   /* elevador sobe com a bala nova */
@@ -2296,14 +2376,14 @@ static void draw_m87(const Xf *g)
         Xf c = *g; xf_translate(&c, v3(0, 0.008f * lev, 0.035f * lev));
         tm_draw(&c, MVD_V, 0, MVD_N0, 0);
     }
-    float ang = 0.70f * lev;
+    float ang = 1.15f * lev;      /* ~66 graus: a alavanca abre pra frente e pra baixo (no HTML: 1.2 rad) */
     {   /* alavanca gira em volta do pino, perto da base do receptor */
-        Xf c = *g; xf_translate(&c, v3(0, M87_LEV_Y, M87_LEV_Z)); xf_rotx(&c, ang); xf_translate(&c, v3(0, -M87_LEV_Y, -M87_LEV_Z));
+        Xf c = *g; xf_translate(&c, v3(0, g_lvY, g_lvZ)); xf_rotx(&c, ang); xf_translate(&c, v3(0, -g_lvY, -g_lvZ));
         tm_draw(&c, MVL_V, 0, MVL_N0, 0);
     }
     {   /* maos: a direita segura a empunhadura e acompanha a argola da alavanca */
         R3 rr = r3_rx(ang);
-        V3 loop = v3(0, -0.16f, 0.064f), pv = v3(0, M87_LEV_Y, M87_LEV_Z);
+        V3 loop = v3(0, g_lpY, g_lpZ), pv = v3(0, g_lvY, g_lvZ);
         V3 hl = vadd(pv, r3_app(&rr, vsub(loop, pv)));
         float k = 0.0f;
         if (lvT >= 0) k = minf_(smooth01(lvT / 0.12f), 1.0f - smooth01((lvT - 0.88f) / 0.12f));
@@ -3144,6 +3224,7 @@ static void render_frame(void)
     g_projm = proj;
     tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
+    g_t3zoom = g_zoom;
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_world(view);
     draw_shadows(view);

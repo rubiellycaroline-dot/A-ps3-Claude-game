@@ -1528,18 +1528,16 @@ static void do_swap(void)
     kT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
 }
 static bool aiming_wall_m87(void);
-static bool buy_m87(void)       /* quadrado olhando pra arma na parede */
+static bool buy_m87(void)       /* quadrado olhando pra arma na parede (nao depende dos dados do modelo) */
 {
-#ifdef HAVE_M87
     if (g_own[2] || !aiming_wall_m87()) return false;
     if (P.pts >= 1500) {
         P.pts -= 1500; g_own[2] = true; g_w[2].mag = 7; g_w[2].res = 28;
         set_msg("M1887 COMPRADA", 1.5f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
+    } else {
+        set_msg("PONTOS INSUFICIENTES", 1.2f); SFX(SND_CLICK, 1.0f);
     }
-    return true;                 /* sem pontos: nao recarrega, so ignora */
-#else
-    return false;
-#endif
+    return true;                 /* sem pontos: nao recarrega, so avisa */
 }
 static void do_buy(void)
 {
@@ -2636,8 +2634,8 @@ static bool aiming_wall_m87(void)
 {
     V3 d = vsub(v3(WM_X, WM_Y, WM_Z), g_cam);
     float L = vlen(d);
-    if (L > 3.4f || L < 0.2f) return false;
-    return vdot(vmul(d, 1.0f / L), g_fwd) > 0.955f;       /* so aparece se a mira estiver na arma */
+    if (L > 4.2f || L < 0.2f) return false;
+    return vdot(vmul(d, 1.0f / L), g_fwd) > 0.90f;        /* mira na regiao da arma (cone de ~25 graus) */
 }
 #ifdef HAVE_M87
 static void draw_wall_m87(MATRIX view)
@@ -3021,10 +3019,8 @@ static void hud_play(void)
         unsigned a = (unsigned)(clampf(g_msgT / 0.4f, 0, 1) * 255.0f);
         text_c(SCR_W * 0.5f, 112, 34, 42, 0xc4261f00u | a, g_msg);
     }
-#ifdef HAVE_M87
     if (!g_own[2] && aiming_wall_m87())
         text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, P.pts < 1500 ? "M1887 (1500) - PONTOS INSUFICIENTES" : "PRESSIONE [QUADRADO] - COMPRAR M1887 (1500)");
-#endif
     if (hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f) {
         bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
         text_c(SCR_W * 0.5f, 372, 14, 18, COL_TXT, full ? "MUNI\307\303O CHEIA"

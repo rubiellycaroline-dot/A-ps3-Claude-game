@@ -1637,7 +1637,11 @@ static float m87_lever(void)
 static void shotgun_update(float dt)
 {
     pT += dt; sgR *= maxf_(0.0f, 1.0f - dt * 5.5f);
-    if (g_pk == 0 && pT >= 0.12f) { g_pk = 1; SFX(SND_SG_PB, 0.9f); SFX(SND_SG_SHELL, 0.8f); }
+    if (g_pk == 0 && pT >= 0.12f) {
+        g_pk = 1; SFX(SND_SG_PB, 0.9f); SFX(SND_SG_SHELL, 0.8f);
+        V3 r = vnorm(v3(-g_fwd.z, 0, g_fwd.x));          /* cartucho vazio sai pela janela, a direita */
+        fx_burst(vadd(g_cam, vadd(vmul(g_fwd, 0.40f), vadd(vmul(r, 0.14f), v3(0, -0.06f, 0)))), 3, hex3(0xc9a24a), 2.2f, 0.03f);
+    }
     if (g_pk == 1 && pT >= 0.32f) { g_pk = 2; if (!pLk) SFX(SND_SG_PF, 0.95f); }
     if (sS == 1) { sT += dt; if (sT >= 0.45f) { sT = 0; sU = 0; sLd = false; sS = 2; } }
     else if (sS == 2) {
@@ -2072,15 +2076,31 @@ static void ak_strip(const Xf *g, float o, float hw, float dep, V3 col)
 #  define HAVE_M87 1
 # endif
 #endif
+#if defined(HAVE_AKTEX) && defined(__has_include)
+# if __has_include("sg_data.h")
+#  include "sg_data.h"
+#  define HAVE_SG 1
+# endif
+#endif
 #ifdef HAVE_AKTEX
-static unsigned *g_akt[2]; static unsigned g_akoff[2]; static bool g_akt_ok;
+#ifdef HAVE_SG
+# define N_TEX 5
+#else
+# define N_TEX 2
+#endif
+static unsigned *g_akt[N_TEX]; static unsigned g_akoff[N_TEX]; static bool g_akt_ok;
 static void aktex_init(void)
 {
-    for (int i = 0; i < 2; i++) {
+    const unsigned *src[N_TEX] = { AK_TEX_METAL, AK_TEX_WOOD
+#ifdef HAVE_SG
+        , SG_TEX_METAL, SG_TEX_LEATHER, SG_TEX_DIAMOND
+#endif
+    };
+    for (int i = 0; i < N_TEX; i++) {
         g_akt[i] = (unsigned *)tiny3d_AllocTexture(256 * 256 * 4);
         if (!g_akt[i]) return;
         g_akoff[i] = tiny3d_TextureOffset(g_akt[i]);
-        memcpy(g_akt[i], i ? AK_TEX_WOOD : AK_TEX_METAL, 256 * 256 * 4);
+        memcpy(g_akt[i], src[i], 256 * 256 * 4);
     }
     g_akt_ok = true;
 }
@@ -2303,6 +2323,23 @@ static void s_poly(const Xf *g, const float (*q)[2], int n, float dep, float x, 
     Xf t = *g; xf_translate(&t, v3(x, 0, 0)); xf_roty(&t, -PI_F * 0.5f);
     gl_prism(&t, q, n, dep, 0, c, 0);
 }
+static void sg_hands(const Xf *g, float pz, float hy, float hz, float ry, float rz)
+{
+    const V3 GL = hex3(0x16171a), SL = hex3(0x2b2d31), SHL = hex3(0xb3201b), BRS = hex3(0xc9a24a);
+    gl_box(g, v3(.004f, ry, rz), v3(0.034f, 0.04f, 0.035f), GL, 0);
+    gl_limb(g, v3(.014f, ry - .003f, rz + .02f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
+    const V3 HFg = v3(-.004f, hy, hz + pz), HP = v3(-0.06f, -0.26f, -0.01f), HT = v3(0, -0.10f, 0.005f);
+    V3 lh = HFg;
+    if (sS == 1) lh = vlerp(HFg, HP, smooth01(sT / 0.45f));
+    else if (sS == 2) lh = sU < 0.5f ? vlerp(HP, HT, smooth01(sU / 0.5f)) : vlerp(HT, HP, smooth01((sU - 0.5f) / 0.5f));
+    else if (sS == 3) lh = vlerp(HP, HFg, smooth01(sT / 0.4f));
+    gl_box(g, lh, v3(0.036f, 0.03f, 0.06f), GL, 0);
+    gl_limb(g, vadd(lh, v3(0, 0, 0.05f)), v3(-0.22f, -0.28f, 0.35f), 0.075f, 0.075f, SL);
+    if (sS == 2 && sU < 0.5f) {                                                   /* cartucho na mao */
+        gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0)), v3(0.01f, 0.01f, 0.025f), SHL, 0);
+        gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0.03f)), v3(0.0105f, 0.0105f, 0.01f), BRS, 0);
+    }
+}
 static void draw_sg(const Xf *g)
 {
     const V3 B = hex3(0x16181b), B2 = hex3(0x2b2e33), PS = hex3(0x111214), L = hex3(0x8d9197), PF = hex3(0x0c0c0e), D = hex3(0x040405), RUB = hex3(0x08090a);
@@ -2356,22 +2393,32 @@ static void draw_sg(const Xf *g)
     gl_box(g, v3(.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0); gl_box(g, v3(-.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0);
     gl_box(g, v3(.0236f, .006f, -.03f + pz), v3(.002f, .01f, .02f), L, 0);
     /* maos */
-    gl_box(g, v3(.004f, -.097f, .135f), v3(0.034f, 0.04f, 0.035f), GL, 0);
-    gl_limb(g, v3(.014f, -.10f, .155f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
-    const V3 HFg = v3(-.004f, -.055f, -.2175f + pz), HP = v3(-0.06f, -0.26f, -0.01f), HT = v3(0, -0.10f, 0.005f);
-    V3 lh = HFg;
-    if (sS == 1) lh = vlerp(HFg, HP, smooth01(sT / 0.45f));
-    else if (sS == 2) lh = sU < 0.5f ? vlerp(HP, HT, smooth01(sU / 0.5f)) : vlerp(HT, HP, smooth01((sU - 0.5f) / 0.5f));
-    else if (sS == 3) lh = vlerp(HP, HFg, smooth01(sT / 0.4f));
-    gl_box(g, lh, v3(0.036f, 0.03f, 0.06f), GL, 0);
-    gl_limb(g, vadd(lh, v3(0, 0, 0.05f)), v3(-0.22f, -0.28f, 0.35f), 0.075f, 0.075f, SL);
-    if (sS == 2 && sU < 0.5f) {                                                   /* cartucho na mao */
-        gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0)), v3(0.01f, 0.01f, 0.025f), SHL, 0);
-        gl_box(g, vadd(lh, v3(0.0f, 0.03f, 0.03f)), v3(0.0105f, 0.0105f, 0.01f), BRS, 0);
-    }
+    sg_hands(g, pz, -.055f, -.2175f, -.097f, .135f);
     muzzle_flash(g, v3(0, 0, -0.74f), 0.11f);
 }
 
+
+#ifdef HAVE_SG
+/* escopeta texturizada (modelo do usuario): corpo, coronha e bomba (desliza com gp_po) */
+static void draw_sg_tex(const Xf *g)
+{
+    g_nearcull = true;
+    tm_draw(g, SGB_V, 0, SGB_N0, 2);
+    tm_draw(g, SGB_V, SGB_N0, SGB_N1, 3);
+    tm_draw(g, SGB_V, SGB_N0 + SGB_N1, SGB_N2, 4);
+    if (adsT < 0.55f) {                                  /* coronha some na mira, como antes */
+        tm_draw(g, SGS_V, 0, SGS_N0, 2);
+        tm_draw(g, SGS_V, SGS_N0, SGS_N1, 3);
+    }
+    float pz = SGPT * gp_po;
+    { Xf d = *g; xf_translate(&d, v3(0, 0, 0.082f * gp_po)); tm_draw(&d, SGD_V, 0, SGD_N0, 2); }   /* portinha abre com a bomba */
+    Xf b = *g; xf_translate(&b, v3(0, 0, pz));
+    tm_draw(&b, SGP_V, 0, SGP_N0, 2);
+    tm_draw(&b, SGP_V, SGP_N0, SGP_N1, 3);
+    sg_hands(g, pz, SG_BOMBA_Y - 0.03f, SG_BOMBA_Z, -0.095f, 0.165f);
+    muzzle_flash(g, v3(0, 0, -0.68f), 0.11f);
+}
+#endif
 
 /* ------------------------------------------------------------------------ */
 /*  FACA tatica: ~950 poligonos gerados no init (lamina com canal, serrilha, */
@@ -2620,7 +2667,13 @@ static void draw_gun(void)
     if (W == 0 && g_akt_ok) draw_ak_tex(&g);
     else
 #endif
-    if (W == 0) draw_ak(&g); else if (W == 1) draw_sg(&g);
+    if (W == 0) draw_ak(&g);
+    else if (W == 1) {
+#ifdef HAVE_SG
+        if (g_akt_ok) draw_sg_tex(&g); else
+#endif
+        draw_sg(&g);
+    }
     else if (W == 3) {
         kn_draw(&g);
         /* mao fechada no cabo + antebraco */

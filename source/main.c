@@ -454,7 +454,7 @@ static bool g_nearcull;
 static const Xf *g_cx;
 static bool g_t3buf;
 static int g_t3type, g_t3n;
-static T3V g_t3v[4096];
+static T3V g_t3v[8192];
 static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
 static void t3_begin(type_polygon t)
 {
@@ -463,7 +463,7 @@ static void t3_begin(type_polygon t)
 }
 static inline void vtx(float x, float y, float z, unsigned rgba)
 {
-    if (g_t3buf) { if (g_t3n < 4096) { T3V *v = &g_t3v[g_t3n++]; v->x = x; v->y = y; v->z = z; v->c = rgba; } return; }
+    if (g_t3buf) { if (g_t3n < 8192) { T3V *v = &g_t3v[g_t3n++]; v->x = x; v->y = y; v->z = z; v->c = rgba; } return; }
     tiny3d_VertexPos(x, y, z);
     tiny3d_VertexColor(rgba);
 }
@@ -2116,7 +2116,12 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
         V3 pw[3];
         for (int k = 0; k < 3; k++) pw[k] = vadd(x->p, r3_app(&x->r, vmul(v3(f[k * 8], f[k * 8 + 1], f[k * 8 + 2]), x->s)));
         V3 gn = vcross(vsub(pw[1], pw[0]), vsub(pw[2], pw[0]));
-        if (vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
+        /* Enrolamento (winding) invertido no modelo: se a normal gravada nos vertices discorda do
+           enrolamento, o teste de "costas" nao e confiavel e o triangulo sumia mesmo de frente.
+           Nesse caso desenha o triangulo (custa so alguns triangulos extras). */
+        V3 na = vadd(vadd(r3_app(&x->r, v3(f[5], f[6], f[7])), r3_app(&x->r, v3(f[13], f[14], f[15]))),
+                     r3_app(&x->r, v3(f[21], f[22], f[23])));
+        if (vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
@@ -3102,6 +3107,26 @@ static void title_camera(void)
     g_flash = 0;
 }
 
+/* A arma e desenhada no espaco da camera depois do mundo. Sem limpar a profundidade, qualquer
+   parede/zumbi/prop perto da camera "come" pedacos da arma. Limpar so o z-buffer e barato no RSX.
+   Se algo der errado no seu ps3dev, ponha NM_GUN_ZCLEAR em 0. */
+#ifndef NM_GUN_ZCLEAR
+#define NM_GUN_ZCLEAR 1
+#endif
+static MATRIX g_projm;
+static void gun_zclear(void)
+{
+#if NM_GUN_ZCLEAR
+    tiny3d_Clear(0, TINY3D_CLEAR_ZBUFFER);
+    tiny3d_AlphaTest(1, 0x10, TINY3D_ALPHA_FUNC_GEQUAL);
+    tiny3d_BlendFunc(1, TINY3D_BLEND_FUNC_SRC_RGB_SRC_ALPHA | TINY3D_BLEND_FUNC_SRC_ALPHA_SRC_ALPHA,
+                     TINY3D_BLEND_FUNC_DST_RGB_ONE_MINUS_SRC_ALPHA | TINY3D_BLEND_FUNC_DST_ALPHA_ZERO,
+                     TINY3D_BLEND_RGB_FUNC_ADD | TINY3D_BLEND_ALPHA_FUNC_ADD);
+    tiny3d_Project3D();
+    tiny3d_SetProjectionMatrix(&g_projm);
+#endif
+}
+
 static void render_frame(void)
 {
     tiny3d_Clear(0xff04060c, TINY3D_CLEAR_ALL);
@@ -3120,6 +3145,7 @@ static void render_frame(void)
         proj.data[0][0] =  960.0f * k * cot_h;
         proj.data[1][1] = -960.0f * k * cot_h;
     }
+    g_projm = proj;
     tiny3d_SetProjectionMatrix(&proj);
     MATRIX view = build_view(g_cam, g_cyaw, g_cpitch, g_croll, g_zoom);
     draw_sky(g_cyaw, g_cpitch, g_croll, g_zoom);
@@ -3130,7 +3156,7 @@ static void render_frame(void)
 #ifdef HAVE_M87
     if (g_state != ST_TITLE && g_akt_ok) draw_wall_m87(view);
 #endif
-    if (g_state != ST_TITLE) draw_gun();
+    if (g_state != ST_TITLE) { gun_zclear(); draw_gun(); }
     switch (g_state) {
     case ST_TITLE: hud_title(); break;
     case ST_PLAY:  hud_play();  break;
@@ -3142,7 +3168,7 @@ static void render_frame(void)
 int main(int argc, char *argv[])
 {
     (void)argc;
-    tiny3d_Init(1024 * 1024);
+    tiny3d_Init(3 * 1024 * 1024);   /* mundo (22000 v) + arma (orcamento proprio) cabem folgados */
     ioPadInit(7);
     audio_start(argv && argv[0] ? argv[0] : NULL);
     font_init();

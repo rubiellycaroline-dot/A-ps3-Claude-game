@@ -2339,23 +2339,42 @@ static void draw_ak_tex(const Xf *g)
 #ifdef HAVE_M87
 /* A alavanca gira em volta do pino que fica na PONTA DE CIMA dela (junto do receptor); a argola
    (onde a mao segura) e a parte mais baixa. Os dois pontos saem da propria malha MVL. */
-static bool g_lvOk; static float g_lvY, g_lvZ, g_lpY, g_lpZ;
+#ifndef M87_LEV_ANG
+#define M87_LEV_ANG 1.25f     /* abertura maxima da alavanca em rad (~72 graus). Aumente se ainda achar pouco. */
+#endif
+static bool g_lvOk; static float g_lvY, g_lvZ, g_lpY, g_lpZ, g_lvSgn = 1.0f;
 static void m87_lever_pts(void)
 {
     if (g_lvOk) return;
     g_lvOk = true;
     g_lvY = M87_LEV_Y; g_lvZ = M87_LEV_Z; g_lpY = -0.16f; g_lpZ = 0.064f;       /* reserva: valores antigos */
     const int nv = 3 * MVL_N0;
-    float ymax = -1e9f, ymin = 1e9f;
-    for (int i = 0; i < nv; i++) { float y = MVL_V[i * 8 + 1]; ymax = maxf_(ymax, y); ymin = minf_(ymin, y); }
-    float ty = 0, tz = 0, by = 0, bz = 0; int tn = 0, bn = 0;
+    float ymin = 1e9f;
+    for (int i = 0; i < nv; i++) ymin = minf_(ymin, MVL_V[i * 8 + 1]);
+    /* argola (onde a mao segura) = parte mais baixa da malha */
+    float by = 0, bz = 0; int bn = 0;
+    for (int i = 0; i < nv; i++)
+        if (MVL_V[i * 8 + 1] < ymin + 0.025f) { by += MVL_V[i * 8 + 1]; bz += MVL_V[i * 8 + 2]; bn++; }
+    if (bn <= 0) return;
+    float ly = by / bn, lz = bz / bn;
+    /* pino = a OUTRA ponta da alavanca: o vertice mais distante da argola. (Antes era a media dos
+       vertices mais altos, que numa alavanca deitada cai no MEIO dela e a argola quase nao se move.) */
+    float best = -1.0f, py = 0, pz = 0;
     for (int i = 0; i < nv; i++) {
-        float y = MVL_V[i * 8 + 1], z = MVL_V[i * 8 + 2];
-        if (y > ymax - 0.012f) { ty += y; tz += z; tn++; }
-        if (y < ymin + 0.025f) { by += y; bz += z; bn++; }
+        float dy = MVL_V[i * 8 + 1] - ly, dz = MVL_V[i * 8 + 2] - lz, d = dy * dy + dz * dz;
+        if (d > best) { best = d; py = MVL_V[i * 8 + 1]; pz = MVL_V[i * 8 + 2]; }
     }
-    if (tn > 0) { g_lvY = ty / tn; g_lvZ = tz / tn; }
-    if (bn > 0) { g_lpY = by / bn + 0.02f; g_lpZ = bz / bn; }
+    float sy = 0, sz = 0; int sn = 0;
+    for (int i = 0; i < nv; i++) {
+        float dy = MVL_V[i * 8 + 1] - py, dz = MVL_V[i * 8 + 2] - pz;
+        if (dy * dy + dz * dz < 0.015f * 0.015f) { sy += MVL_V[i * 8 + 1]; sz += MVL_V[i * 8 + 2]; sn++; }
+    }
+    if (sn > 0) { g_lvY = sy / sn; g_lvZ = sz / sn; }
+    g_lpY = ly + 0.02f; g_lpZ = lz;
+    /* sentido do giro: a argola tem que ir para a FRENTE (z menor), qualquer que seja o formato */
+    float vy = g_lpY - g_lvY, vz = g_lpZ - g_lvZ, a = M87_LEV_ANG;
+    float zp = vy * sinf(a) + vz * cosf(a), zn = -vy * sinf(a) + vz * cosf(a);
+    g_lvSgn = zp <= zn ? 1.0f : -1.0f;
 }
 static void draw_m87(const Xf *g)
 {
@@ -2376,7 +2395,7 @@ static void draw_m87(const Xf *g)
         Xf c = *g; xf_translate(&c, v3(0, 0.008f * lev, 0.035f * lev));
         tm_draw(&c, MVD_V, 0, MVD_N0, 0);
     }
-    float ang = 1.15f * lev;      /* ~66 graus: a alavanca abre pra frente e pra baixo (no HTML: 1.2 rad) */
+    float ang = g_lvSgn * M87_LEV_ANG * lev;      /* abre pra frente e pra baixo (no HTML: 1.2 rad) */
     {   /* alavanca gira em volta do pino, perto da base do receptor */
         Xf c = *g; xf_translate(&c, v3(0, g_lvY, g_lvZ)); xf_rotx(&c, ang); xf_translate(&c, v3(0, -g_lvY, -g_lvZ));
         tm_draw(&c, MVL_V, 0, MVL_N0, 0);

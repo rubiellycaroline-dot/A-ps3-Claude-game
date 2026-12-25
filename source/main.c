@@ -1479,9 +1479,10 @@ static void pad_poll(Input *in)
 /*  9. ARMAS: AK-47 e escopeta pump                                         */
 /* ------------------------------------------------------------------------ */
 typedef struct { int mag, res; } WSt;
-static WSt g_w[3];
-static const int WRES[3] = { 210, 54, 0 };
-static const char *WNAME[3] = { "AK-47", "PUMP 12", "FACA" };
+static WSt g_w[4];
+static const int WRES[4] = { 210, 54, 28, 0 };
+static const char *WNAME[4] = { "AK-47", "PUMP 12", "M1887", "FACA" };
+static bool g_own[4] = { true, true, false, true };   /* armas que o jogador tem */
 static float kT = -1.0f; static int kAlt; static bool kHit;   /* faca: fase do golpe */
 static int W;                                  /* arma atual */
 static float fcd, rec, kick, adsT, sw, mvS, g_fov = FOV_HIP;
@@ -1491,6 +1492,7 @@ static bool g_ads;
 static float rl = -1, rlD; static bool tac;
 /* escopeta */
 static int sS; static float sT, sU, pT = 9.0f, sgR, sgdn; static bool sLd, sFin, pLk;
+static int mS; static float mT, mU, mdn, lvT = -1.0f; static bool mLd, mFin, lvEj;   /* M1887: recarga e ciclo da alavanca */
 static int g_pk = 3;                           /* estagio dos sons do bombeamento */
 /* pose da arma (espaco da camera) */
 static float gp_x, gp_y, gp_z, gp_rx, gp_ry, gp_rz, gp_po, gp_magoff, gp_hdl;
@@ -1499,7 +1501,8 @@ static float gp_lhk;
 
 static void weapons_reset(void)
 {
-    g_w[0].mag = 30; g_w[0].res = 120; g_w[1].mag = 6; g_w[1].res = 30;
+    g_w[0].mag = 30; g_w[0].res = 120; g_w[1].mag = 6; g_w[1].res = 30; g_w[2].mag = 7; g_w[2].res = 28;
+    g_own[2] = false; mS = 0; mdn = 0; lvT = -1.0f; mLd = mFin = false;
     W = 0; kT = -1; rl = -1; sS = 0; sT = sU = 0; pT = 9.0f; sgR = sgdn = 0; sLd = sFin = pLk = false;
     swT = -1; sw = 0; fcd = 0; rec = kick = adsT = 0; g_ads = false; g_flash = 0; gp_magvis = true; gp_magoff = 0;
 }
@@ -1509,6 +1512,9 @@ static void do_reload(void)
     if (!(sw < 0.05f) || swT >= 0) return;
     if (W == 0) {
         if (rl < 0 && g_w[0].mag < 30 && g_w[0].res > 0) { tac = g_w[0].mag > 0; rlD = tac ? 2.6f : 3.4f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.9f, 0, TAG_CLIP); }
+    } else if (W == 2 && mS == 0 && lvT < 0 && rl < 0 && g_w[2].mag < 7 && g_w[2].res > 0) {
+        mS = 1; mT = mU = 0; mLd = mFin = false; rl = 0;
+        snd_stop_tag(TAG_CLIP); snd_play(SND_SG_ST, 0.8f, 0, TAG_CLIP);
     } else if (W == 1 && sS == 0 && rl < 0 && g_w[1].mag < 6 && g_w[1].res > 0) {
         sS = 1; sT = sU = 0; sLd = sFin = false; rl = 0;
         snd_stop_tag(TAG_CLIP); snd_play(SND_SG_ST, 0.8f, 0, TAG_CLIP);
@@ -1517,14 +1523,22 @@ static void do_reload(void)
 static void do_swap(void)
 {
     if (swT >= 0) return;
-    swT = (W + 1) % 3; kT = -1; rl = -1; sS = 0; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
+    { int n = W; do { n = (n + 1) % 4; } while (!g_own[n]); swT = n; }
+    kT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
 }
 static void do_buy(void)
 {
     bool near = hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f;
-    bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1];
+#ifdef HAVE_M87
+    if (near && !g_own[2] && P.pts >= 1500) {
+        P.pts -= 1500; g_own[2] = true; g_w[2].mag = 7; g_w[2].res = 28;
+        set_msg("M1887 COMPRADA", 1.5f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
+        return;
+    }
+#endif
+    bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
     if (near && P.pts >= 500 && !full) {
-        P.pts -= 500; g_w[0].res = WRES[0]; g_w[1].res = WRES[1];
+        P.pts -= 500; g_w[0].res = WRES[0]; g_w[1].res = WRES[1]; if (g_own[2]) g_w[2].res = WRES[2];
         set_msg("MUNI\307\303O COMPRADA", 1.5f); SFX(SND_BUY, 1.0f);
         rumble(0, 60, 0.06f);
     }
@@ -1545,11 +1559,25 @@ static void shoot_ak(void)
     rumble(1, 70, 0.06f);                              /* AK: tranco curto e leve */
 }
 
+static void sg_pellets(void);
 static void shoot_sg(void)
 {
     SFX(SND_SG_SHOT, 1.0f); g_pk = 0;
     g_w[1].mag--; pT = 0; if (g_w[1].mag <= 0) pLk = true;
     sgR = 1.0f; kick += g_ads ? 0.03f : 0.075f; g_flash = 0.09f; g_shake = maxf_(g_shake, 0.4f);
+    sg_pellets();
+}
+
+static void shoot_m87(void)
+{
+    SFX(SND_SG_SHOT, 1.0f);
+    g_w[2].mag--; lvT = 0; lvEj = false;
+    sgR = 1.0f; kick += g_ads ? 0.035f : 0.085f; g_flash = 0.09f; g_shake = maxf_(g_shake, 0.45f);
+    sg_pellets();
+}
+
+static void sg_pellets(void)
+{
     float sp = (g_ads ? 0.026f : 0.052f) + (mvS > 0.5f ? 0.012f : 0.0f);
     V3 rt = vnorm(vcross(g_fwd, v3(0, 1, 0))), up = vcross(rt, g_fwd);
     bool hz[MAX_Z]; memset(hz, 0, sizeof hz);
@@ -1563,6 +1591,39 @@ static void shoot_sg(void)
     }
     for (int i = 0; i < MAX_Z; i++) if (hz[i] && !g_z[i].dead) P.pts += 10;
     rumble(1, 235, 0.22f);                             /* escopeta: coice forte e longo */
+}
+
+static void m87_update(float dt)
+{
+    if (lvT >= 0) {                                    /* alavanca: desce (ejeta) e sobe (chama a proxima) */
+        float o = lvT; lvT += dt / 0.95f;
+        if (o < 0.20f && lvT >= 0.20f) SFX(SND_SG_PB, 0.9f);
+        if (!lvEj && lvT >= 0.30f) {
+            lvEj = true; SFX(SND_SG_SHELL, 0.8f);
+            V3 rt = vnorm(vcross(g_fwd, v3(0, 1, 0)));
+            V3 p = vadd(g_cam, vadd(vmul(rt, 0.16f), vadd(vmul(g_fwd, 0.45f), v3(0, -0.12f, 0))));
+            fx_burst(p, 2, hex3(0xd9a441), 1.6f, 0.025f);
+        }
+        if (o < 0.62f && lvT >= 0.62f) SFX(SND_SG_PF, 0.95f);
+        if (lvT >= 1.0f) lvT = -1.0f;
+    }
+    if (mS == 1) { mT += dt; if (mT >= 0.45f) { mT = 0; mU = 0; mLd = false; mS = 2; } }
+    else if (mS == 2) {
+        mU += dt / 0.42f;
+        if (mU >= 0.5f && !mLd) {
+            mLd = true; g_w[2].mag++; g_w[2].res--;
+            snd_play(SND_SG_INS, 0.95f, 0, TAG_CLIP); rumble(1, 95, 0.07f);
+            if (g_w[2].mag >= 7 || g_w[2].res <= 0) mFin = true;
+        }
+        if (mU >= 1.0f) { mU = 0; mLd = false; if (mFin) { mFin = false; mS = 3; mT = 0; } }
+    } else if (mS == 3) { mT += dt; if (mT >= 0.4f) { mS = 0; rl = -1; } }
+    float dT = (W == 2 && (mS == 1 || mS == 2)) ? 1.0f : 0.0f;
+    mdn += (dT - mdn) * minf_(1.0f, dt * (dT > 0 ? 8.0f : 9.0f));
+}
+static float m87_lever(void)
+{
+    if (lvT < 0) return 0.0f;
+    return smooth01(lvT / 0.30f) * (1.0f - smooth01((lvT - 0.55f) / 0.35f));
 }
 
 static void shotgun_update(float dt)
@@ -1612,6 +1673,13 @@ static void gun_pose(float dt)
         gp_z = -0.28f + a * 0.33f + 0.03f * dd + ku * 0.055f;
         gp_rx = ku * 0.16f + 0.3f * dd + brth * 0.004f; gp_ry = -0.12f * dd; gp_rz = 0.25f * dd;
     } else if (W == 2) {
+        float dn = mdn, lv = m87_lever();
+        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
+        gp_x = lerpf(0.12f, 0.0f, a) + cosf(bob * 0.5f) * 0.01f * mvN * (1 - a) - 0.05f * dn;
+        gp_y = lerpf(-0.165f, -0.0425f, a) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + brth * 0.003f + sgR * 0.02f + 0.05f * dn - 0.012f * lv;
+        gp_z = -0.25f + a * 0.33f + sgR * 0.09f - 0.08f * dn;
+        gp_rx = brth * 0.004f + sgR * 0.24f + 0.5f * dn + 0.06f * lv; gp_ry = 0.035f * (1 - a) + 0.2f * dn; gp_rz = -0.9f * dn;
+    } else if (W == 3) {
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
         float k = kT, sl = 0, st = 0;
         if (k >= 0) {
@@ -1678,7 +1746,7 @@ static void update_play(float dt, const Input *in)
     float sens = g_ads ? 0.55f : 1.0f;
     P.yaw -= in->rx * 2.6f * sens * dt;
     P.pitch = clampf(P.pitch + (LOOK_INVERT_Y ? -1.0f : 1.0f) * in->ry * 1.8f * sens * dt, -1.45f, 1.45f);
-    g_ads = in->ads && rl < 0 && sS == 0 && swT < 0 && W != 2;
+    g_ads = in->ads && rl < 0 && sS == 0 && swT < 0 && mS == 0 && W != 3;
 
     float fw = in->ly, sd = in->lx, l = hypotf(fw, sd);
     if (l > 1.0f) { fw /= l; sd /= l; }
@@ -1702,7 +1770,7 @@ static void update_play(float dt, const Input *in)
     g_fov += (tf - g_fov) * minf_(1.0f, dt * 10.0f);
 
     fcd -= dt;
-    if (W == 2 && in->fire && sw < 0.05f && swT < 0 && kT < 0 && fcd <= 0) {
+    if (W == 3 && in->fire && sw < 0.05f && swT < 0 && kT < 0 && fcd <= 0) {
         kT = 0; kAlt ^= 1; kHit = false; fcd = 0.45f; SFX(SND_SWISH, 1.0f);
     }
     if (kT >= 0) {
@@ -1725,10 +1793,12 @@ static void update_play(float dt, const Input *in)
         if (kT >= 1.0f) kT = -1.0f;
     }
     bool sgInterrupt = W == 1 && (sS == 2 || sS == 3) && g_w[1].mag > 0 && !pLk;
-    if (W != 2 && in->fire && sw < 0.05f && swT < 0 && (rl < 0 || sgInterrupt) && fcd <= 0) {
+    bool m87Int = W == 2 && (mS == 2 || mS == 3) && g_w[2].mag > 0;
+    if (W != 3 && in->fire && sw < 0.05f && swT < 0 && (rl < 0 || sgInterrupt || m87Int) && fcd <= 0 && lvT < 0) {
         if (g_w[W].mag > 0) {
             snd_stop_tag(TAG_CLIP);
             if (W == 1) { sS = 0; sFin = false; rl = -1; shoot_sg(); fcd = 0.74f; }
+            else if (W == 2) { mS = 0; mFin = false; rl = -1; shoot_m87(); fcd = 0.95f; }
             else { shoot_ak(); fcd = 0.095f; }
         } else { fcd = 0.3f; SFX(SND_CLICK, 1.0f); do_reload(); }
     }
@@ -1740,10 +1810,10 @@ static void update_play(float dt, const Input *in)
     adsT += ((g_ads ? 1.0f : 0.0f) - adsT) * minf_(1.0f, dt * 10.0f);
     rec = maxf_(0.0f, rec - dt * 9.0f);
     g_flash -= dt;
-    shotgun_update(dt);
+    shotgun_update(dt); m87_update(dt);
     if (swT >= 0) {
         sw = minf_(1.0f, sw + dt * 5.5f);
-        if (sw >= 1.0f) { W = swT; swT = -1; rl = -1; sS = 0; pT = 9.0f; }
+        if (sw >= 1.0f) { W = swT; swT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; pT = 9.0f; }
     } else sw = maxf_(0.0f, sw - dt * 5.5f);
     gun_pose(dt);
     world_lights_update();
@@ -1988,6 +2058,12 @@ static void ak_strip(const Xf *g, float o, float hw, float dep, V3 col)
 #  define HAVE_AKTEX 1
 # endif
 #endif
+#if defined(HAVE_AKTEX) && defined(__has_include)
+# if __has_include("m87_data.h")
+#  include "m87_data.h"
+#  define HAVE_M87 1
+# endif
+#endif
 #ifdef HAVE_AKTEX
 static unsigned *g_akt[2]; static unsigned g_akoff[2]; static bool g_akt_ok;
 static void aktex_init(void)
@@ -2167,6 +2243,47 @@ static void draw_ak_tex(const Xf *g)
     gl_box(g, lh, v3(0.034f, 0.03f, 0.05f), GL, 0);
     gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
     muzzle_flash(g, v3(0, 0.0207f, -0.76f), 0.07f);
+}
+#endif
+
+#ifdef HAVE_M87
+static void draw_m87(const Xf *g)
+{
+    const V3 SL = hex3(0x2b2d31), GL = hex3(0x16171a), BR = hex3(0xd9a441);
+    g_nearcull = true;
+    float lev = m87_lever();
+    float elk = 0.0f;
+    if (lvT >= 0) elk = smooth01((lvT - 0.12f) / 0.2f) * (1.0f - smooth01((lvT - 0.62f) / 0.25f));
+    tm_draw(g, MVB_V, 0, MVB_N0, 0);                       /* corpo e cano: metal */
+    tm_draw(g, MVB_V, MVB_N0, MVB_N1, 1);                  /* coronha e guarda-maos: madeira */
+    {   /* elevador sobe com a bala nova */
+        Xf c = *g; xf_translate(&c, v3(0, 0.030f * elk, 0));
+        tm_draw(&c, MVE_V, 0, MVE_N0, 0);
+        if (elk > 0.05f && g_w[2].mag > 0) gl_cylz(&c, v3(0, M87_EL_Y + 0.006f, M87_EL_Z), 0.0042f, 0.045f, BR, 8, 0);
+    }
+    {   /* portinha desliza para tras quando a alavanca desce */
+        Xf c = *g; xf_translate(&c, v3(0, 0.008f * lev, 0.035f * lev));
+        tm_draw(&c, MVD_V, 0, MVD_N0, 0);
+    }
+    float ang = 0.70f * lev;
+    {   /* alavanca gira em volta do pino, perto da base do receptor */
+        Xf c = *g; xf_translate(&c, v3(0, M87_LEV_Y, M87_LEV_Z)); xf_rotx(&c, ang); xf_translate(&c, v3(0, -M87_LEV_Y, -M87_LEV_Z));
+        tm_draw(&c, MVL_V, 0, MVL_N0, 0);
+    }
+    {   /* maos: a direita segura a empunhadura e acompanha a argola da alavanca */
+        R3 rr = r3_rx(ang);
+        V3 loop = v3(0, -0.16f, 0.064f), pv = v3(0, M87_LEV_Y, M87_LEV_Z);
+        V3 hl = vadd(pv, r3_app(&rr, vsub(loop, pv)));
+        float k = 0.0f;
+        if (lvT >= 0) k = minf_(smooth01(lvT / 0.12f), 1.0f - smooth01((lvT - 0.88f) / 0.12f));
+        V3 hr = vlerp(v3(0, -0.086f, 0.035f), hl, k);
+        gl_box(g, hr, v3(0.032f, 0.036f, 0.03f), GL, 0);
+        gl_limb(g, vadd(hr, v3(0.02f, -0.01f, 0.03f)), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
+        V3 lh = vlerp(v3(0, -0.035f, -0.36f), v3(0, -0.075f, -0.30f), smooth01(mdn));
+        gl_box(g, lh, v3(0.034f, 0.03f, 0.05f), GL, 0);
+        gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
+    }
+    muzzle_flash(g, v3(0, 0.0f, -0.76f), 0.08f);
 }
 #endif
 
@@ -2458,12 +2575,16 @@ static void draw_gun(void)
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
     g_nearcull = true;
+#ifdef HAVE_M87
+    if (W == 2 && g_akt_ok) draw_m87(&g);
+    else
+#endif
 #ifdef HAVE_AKTEX
     if (W == 0 && g_akt_ok) draw_ak_tex(&g);
     else
 #endif
     if (W == 0) draw_ak(&g); else if (W == 1) draw_sg(&g);
-    else {
+    else if (W == 3) {
         kn_draw(&g);
         /* mao fechada no cabo + antebraco */
         const V3 skin = { 0.74f, 0.55f, 0.43f }, slv = { 0.17f, 0.20f, 0.16f };
@@ -2797,8 +2918,8 @@ static void hud_play(void)
     text(22, 14, 30, 36, COL_RED, b);
     snprintf(b, sizeof b, "%d", P.pts);
     text(24, 58, 20, 24, COL_TXT, b);
-    if (W == 2) snprintf(b, sizeof b, "--"); else snprintf(b, sizeof b, "%d / %d", g_w[W].mag, g_w[W].res);
-    text_r(826, 14, 26, 32, (W != 2 && g_w[W].mag == 0) ? COL_RED : COL_TXT, b);
+    if (W == 3) snprintf(b, sizeof b, "--"); else snprintf(b, sizeof b, "%d / %d", g_w[W].mag, g_w[W].res);
+    text_r(826, 14, 26, 32, (W != 3 && g_w[W].mag == 0) ? COL_RED : COL_TXT, b);
     text_r(826, 52, 16, 20, 0xc9c2a8ffu, WNAME[W]);
     if (!g_torch) text_r(826, 78, 12, 16, 0x9a9684ffu, "LANTERNA OFF");
     if (g_msgT > 0) {
@@ -2806,7 +2927,10 @@ static void hud_play(void)
         text_c(SCR_W * 0.5f, 112, 34, 42, 0xc4261f00u | a, g_msg);
     }
     if (hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f) {
-        bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1];
+        bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
+#ifdef HAVE_M87
+        if (!g_own[2]) text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, P.pts < 1500 ? "M1887 (1500) - PONTOS INSUFICIENTES" : "PRESSIONE [O] - COMPRAR M1887 (1500)");
+#endif
         text_c(SCR_W * 0.5f, 372, 14, 18, COL_TXT, full ? "MUNI\307\303O CHEIA"
                : (P.pts < 500 ? "[O] MUNI\307\303O (500) - PONTOS INSUFICIENTES" : "PRESSIONE [O] - MUNI\307\303O (500)"));
     }

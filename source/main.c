@@ -52,8 +52,8 @@
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
-#define FOV_HIP            72.0f
-#define FOV_ADS            52.0f
+#define FOV_HIP            90.0f
+#define FOV_ADS            70.0f
 
 #define PI_F   3.14159265358979f
 #define TAU_F  6.28318530717959f
@@ -811,6 +811,7 @@ static void world_init(void)
     add_box(-14, 0.5f, -14.4f, .9f, .5f, .45f, 0x0c2a12, true);
     add_col(-14, -14.4f, .9f, .45f);
     add_glow(-14, 0.75f, -13.93f, .7f, .18f, .01f, 0x44ff77);
+    add_box(-14, 1.7f, -14.86f, .75f, .22f, .03f, 0x2a1d12, false);        /* placa onde fica a M1887 na parede */
     add_light(SHOP_X, 2.0f, SHOP_Z - 1.0f, v3(0.2f, 1.0f, 0.4f), 0.55f, 9.0f);
     /* postes, barris, arvores */
     lamp(-20, 18); lamp(18, -20); lamp(22, 20);
@@ -1526,16 +1527,23 @@ static void do_swap(void)
     { int n = W; do { n = (n + 1) % 4; } while (!g_own[n]); swT = n; }
     kT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
 }
+static bool aiming_wall_m87(void);
+static bool buy_m87(void)       /* quadrado olhando pra arma na parede */
+{
+#ifdef HAVE_M87
+    if (g_own[2] || !aiming_wall_m87()) return false;
+    if (P.pts >= 1500) {
+        P.pts -= 1500; g_own[2] = true; g_w[2].mag = 7; g_w[2].res = 28;
+        set_msg("M1887 COMPRADA", 1.5f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
+    }
+    return true;                 /* sem pontos: nao recarrega, so ignora */
+#else
+    return false;
+#endif
+}
 static void do_buy(void)
 {
     bool near = hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f;
-#ifdef HAVE_M87
-    if (near && !g_own[2] && P.pts >= 1500) {
-        P.pts -= 1500; g_own[2] = true; g_w[2].mag = 7; g_w[2].res = 28;
-        set_msg("M1887 COMPRADA", 1.5f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
-        return;
-    }
-#endif
     bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
     if (near && P.pts >= 500 && !full) {
         P.pts -= 500; g_w[0].res = WRES[0]; g_w[1].res = WRES[1]; if (g_own[2]) g_w[2].res = WRES[2];
@@ -1762,7 +1770,7 @@ static void update_play(float dt, const Input *in)
     camera_update();
 
     if (in->torch) g_torch = !g_torch;                 /* L1: lanterna */
-    if (in->reload) do_reload();
+    if (in->reload && !buy_m87()) do_reload();
     if (in->swap) do_swap();
     if (in->buy) do_buy();
 
@@ -2088,14 +2096,14 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
         V3 pw[3];
         for (int k = 0; k < 3; k++) pw[k] = vadd(x->p, r3_app(&x->r, vmul(v3(f[k * 8], f[k * 8 + 1], f[k * 8 + 2]), x->s)));
         V3 gn = vcross(vsub(pw[1], pw[0]), vsub(pw[2], pw[0]));
-        if (vdot(gn, vsub(v3(0, 0, 0), pw[0])) <= 0.0f) continue;            /* costas */
+        if (vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
             V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
             in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
-            in[k].c = pack_rgba(shade_view(nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
-            d[k] = -pw[k].z;
+            in[k].c = pack_rgba(x->vs ? shade_view(nw, v3(1.0f, 1.0f, 1.0f)) : shade_world(pw[k], nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
+            d[k] = x->vs ? -pw[k].z : vdot(vsub(pw[k], g_cam), g_fwd);
         }
         TMV out[4]; int m = 0;
         for (int k = 0; k < 3; k++) {
@@ -2568,6 +2576,35 @@ static void kn_draw(const Xf *x)
     }
 }
 
+
+#define WM_X (-14.0f)
+#define WM_Y 1.7f
+#define WM_Z (-14.78f)
+static bool aiming_wall_m87(void)
+{
+    V3 d = vsub(v3(WM_X, WM_Y, WM_Z), g_cam);
+    float L = vlen(d);
+    if (L > 3.4f || L < 0.2f) return false;
+    return vdot(vmul(d, 1.0f / L), g_fwd) > 0.955f;       /* so aparece se a mira estiver na arma */
+}
+#ifdef HAVE_M87
+static void draw_wall_m87(MATRIX view)
+{
+    V3 d = vsub(v3(WM_X, WM_Y, WM_Z), g_cam);
+    float L = vlen(d);
+    if (L > 22.0f || L < 0.05f || vdot(vmul(d, 1.0f / L), g_fwd) < -0.1f) return;
+    Xf x = xf_world(view, true);
+    xf_translate(&x, v3(WM_X, WM_Y, WM_Z));
+    xf_roty(&x, PI_F * 0.5f);                            /* cano para o lado, lado esquerdo da arma para a sala */
+    xf_translate(&x, v3(0, 0, 0.29f));
+    tm_draw(&x, MVB_V, 0, MVB_N0, 0);
+    tm_draw(&x, MVB_V, MVB_N0, MVB_N1, 1);
+    tm_draw(&x, MVE_V, 0, MVE_N0, 0);
+    tm_draw(&x, MVD_V, 0, MVD_N0, 0);
+    tm_draw(&x, MVL_V, 0, MVL_N0, 0);
+}
+#endif
+
 static void draw_gun(void)
 {
     g_vtx = 0;                                   /* a arma tem orcamento proprio (modelo detalhado) */
@@ -2926,11 +2963,12 @@ static void hud_play(void)
         unsigned a = (unsigned)(clampf(g_msgT / 0.4f, 0, 1) * 255.0f);
         text_c(SCR_W * 0.5f, 112, 34, 42, 0xc4261f00u | a, g_msg);
     }
+#ifdef HAVE_M87
+    if (!g_own[2] && aiming_wall_m87())
+        text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, P.pts < 1500 ? "M1887 (1500) - PONTOS INSUFICIENTES" : "PRESSIONE [QUADRADO] - COMPRAR M1887 (1500)");
+#endif
     if (hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f) {
         bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
-#ifdef HAVE_M87
-        if (!g_own[2]) text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, P.pts < 1500 ? "M1887 (1500) - PONTOS INSUFICIENTES" : "PRESSIONE [O] - COMPRAR M1887 (1500)");
-#endif
         text_c(SCR_W * 0.5f, 372, 14, 18, COL_TXT, full ? "MUNI\307\303O CHEIA"
                : (P.pts < 500 ? "[O] MUNI\307\303O (500) - PONTOS INSUFICIENTES" : "PRESSIONE [O] - MUNI\307\303O (500)"));
     }
@@ -3036,6 +3074,9 @@ static void render_frame(void)
     draw_shadows(view);
     zombies_draw(view);
     fx_draw(view);
+#ifdef HAVE_M87
+    if (g_state != ST_TITLE && g_akt_ok) draw_wall_m87(view);
+#endif
     if (g_state != ST_TITLE) draw_gun();
     switch (g_state) {
     case ST_TITLE: hud_title(); break;

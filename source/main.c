@@ -49,6 +49,7 @@
 #define SCR_H              512.0f
 #define VTX_BUDGET         22000  /* limite de vertices 3D por quadro (buffer de 1 MB) */
 #define FAR_DIST           62.0f  /* distancia maxima de desenho (a neblina ja apagou) */
+#define MAX_PROPS          420
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
@@ -246,6 +247,7 @@ static bool snd_parse(const unsigned char *buf, long sz)
     g_sndmem = (short *)(void *)buf;   /* PPC e big-endian: PCM ja nativo */
     return true;
 }
+static void update_cull_basis(void);
 
 /* Sons embutidos no codigo (source/sounds_data.h). Se o arquivo nao existir, tenta sounds.bin na USRDIR. */
 #if defined(__has_include)
@@ -364,6 +366,23 @@ static void audio_start(const char *argv0)
 
 static V3 g_cam = { 0, 1.5f, 6 };          /* posicao da camera no mundo */
 static V3 g_fwd = { 0, 0, -1 };            /* direcao da camera */
+static V3 g_view_right = { 1, 0, 0 }, g_view_up = { 0, 1, 0 };
+static float g_cyaw, g_cpitch, g_croll, g_zoom = 1.0f;
+static float g_cull_tan_h = 1.0f, g_cull_tan_v = 0.5625f;
+static float g_cull_pad_h = 1.41421356f, g_cull_pad_v = 1.14734748f;
+static void update_cull_basis(void)
+{
+    float cy = cosf(g_cyaw), sy = sinf(g_cyaw);
+    float cr = cosf(g_croll), sr = sinf(g_croll);
+    V3 right = v3(cy, 0.0f, -sy);
+    V3 up = vnorm(vcross(right, g_fwd));
+    g_view_right = vadd(vmul(right, cr), vmul(up, sr));
+    g_view_up = vsub(vmul(up, cr), vmul(right, sr));
+    g_cull_tan_h = 1.0f / g_zoom;
+    g_cull_tan_v = g_cull_tan_h * (9.0f / 16.0f);
+    g_cull_pad_h = sqrtf(1.0f + g_cull_tan_h * g_cull_tan_h);
+    g_cull_pad_v = sqrtf(1.0f + g_cull_tan_v * g_cull_tan_v);
+}
 static float g_flash;                      /* clarao do tiro (s restantes) */
 static bool g_torch = true;                /* lanterna ligada? (L1) */
 static float g_tt;                         /* tempo de jogo */
@@ -460,20 +479,46 @@ static const signed char FV[6][4][3] = {
 #define WSIDE_K 2.5f         /* guard band: |x|,|y| <= K*profundidade/zoom (limita as coordenadas de tela) */
 typedef struct { float x, y, z; unsigned c; float cx, cy, cz; } T3V;
 static bool g_nearcull;
+static bool g_gun_show_backfaces;
 static bool g_wclip;          /* objeto de MUNDO perto da camera / grande: recortar no t3_end() */
 static float g_t3zoom = 1.0f; /* zoom da view atual (render_frame atualiza) */
 static const Xf *g_cx;
 static bool g_t3buf;
 static int g_t3type, g_t3n;
 static T3V g_t3v[8192];
-static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
+typedef struct { float x, y, z; unsigned c; } PropBatchV;
+static PropBatchV g_prop_quads[MAX_PROPS * 64], g_prop_tris[MAX_PROPS * 96];
+static int g_prop_quad_n, g_prop_tri_n;
+static bool g_prop_batch;
+static MATRIX g_mv_cache;
+static bool g_mv_cache_valid;
+static void t3_set_matrix(const MATRIX *m)
+{
+    tiny3d_SetMatrixModelView((MATRIX *)m);
+    g_mv_cache = *m;
+    g_mv_cache_valid = true;
+}
+static void t3_mv(const Xf *x)
+{
+    g_cx = x;
+    if (g_prop_batch) return;
+    if (!g_mv_cache_valid || memcmp(&g_mv_cache, &x->m, sizeof x->m) != 0) t3_set_matrix(&x->m);
+}
 static void t3_begin(type_polygon t)
 {
+    if (g_prop_batch) { g_t3type = (int)t; return; }
     g_t3buf = (g_wclip || (g_nearcull && g_cx && g_cx->vs)) && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
     if (g_t3buf) { g_t3type = (int)t; g_t3n = 0; } else tiny3d_SetPolygon(t);
 }
 static inline void vtx(float x, float y, float z, unsigned rgba)
 {
+    if (g_prop_batch) {
+        V3 w = vadd(g_cx->p, r3_app(&g_cx->r, vmul(v3(x, y, z), g_cx->s)));
+        PropBatchV v = { w.x, w.y, w.z, rgba };
+        if (g_t3type == (int)TINY3D_QUADS) g_prop_quads[g_prop_quad_n++] = v;
+        else g_prop_tris[g_prop_tri_n++] = v;
+        return;
+    }
     if (g_t3buf) { if (g_t3n < 8192) { T3V *v = &g_t3v[g_t3n++]; v->x = x; v->y = y; v->z = z; v->c = rgba; } return; }
     tiny3d_VertexPos(x, y, z);
     tiny3d_VertexColor(rgba);
@@ -526,6 +571,7 @@ static int t3_clip(const T3V *src, int n, T3V *dst, int np, float nd)
 }
 static int t3_end(void)
 {
+    if (g_prop_batch) return 0;
     if (!g_t3buf) return tiny3d_End();
     g_t3buf = false;
     const bool vs = g_cx->vs;
@@ -567,9 +613,12 @@ static bool cull_ok(const Xf *x, V3 wc, float rad)
 {
     if (x->vs) return !g_nearcull || (-wc.z + rad) >= NEAR_D;   /* so descarta se estiver totalmente atras */
     V3 d = vsub(wc, g_cam);
+    float depth = vdot(d, g_fwd);
     float lim = FAR_DIST + rad;
     if (vdot(d, d) > lim * lim) return false;
-    if (vdot(d, g_fwd) < -rad) return false;
+    if (depth < -rad) return false;
+    if (fabsf(vdot(d, g_view_right)) > depth * g_cull_tan_h + rad * g_cull_pad_h) return false;
+    if (fabsf(vdot(d, g_view_up)) > depth * g_cull_tan_v + rad * g_cull_pad_v) return false;
     return true;
 }
 
@@ -757,11 +806,10 @@ static void rumble_stop(void) { memset(&g_rum, 0, sizeof g_rum); rumble_apply();
 /*  6. MUNDO: patio murado, abrigo, carro, barris, postes, arvores          */
 /* ------------------------------------------------------------------------ */
 enum { PR_BOX, PR_CYL, PR_GLOW };
-typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool top; } Prop;
+typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool top; R3 rot; MATRIX local; float rad; } Prop;
 typedef struct { V3 mn, mx; } Aabb;
 typedef struct { float x, z, hx, hz; } Col;
 
-#define MAX_PROPS  420
 #define MAX_COLS   64
 static Prop g_props[MAX_PROPS];   static int g_nprops;
 static Aabb g_solids[MAX_PROPS];  static int g_nsolids;
@@ -919,6 +967,18 @@ static void world_init(void)
         if (vdot(vcross(vsub(p1, p0), vsub(p2, p0)), d) > 0) { V3 t = p1; p1 = p2; p2 = t; }   /* face voltada p/ a origem */
         g_stars[i][0] = p0; g_stars[i][1] = p1; g_stars[i][2] = p2;
     }
+    for (int i = 0; i < g_nprops; i++) {
+        Prop *p = &g_props[i];
+        Xf x = xf_world(MatrixIdentity(), true);
+        xf_translate(&x, p->pos);
+        if (p->rx != 0.0f) xf_rotx(&x, p->rx);
+        if (p->rz != 0.0f) xf_rotz(&x, p->rz);
+        p->rot = x.r;
+        p->local = x.m;
+        p->rad = p->type == PR_CYL
+            ? sqrtf(maxf_(p->dim.x, p->dim.y) * maxf_(p->dim.x, p->dim.y) + p->dim.z * p->dim.z * 0.25f)
+            : vlen(p->dim);
+    }
 }
 
 /* empurra (x,z) para fora das colisoes - raio r */
@@ -952,12 +1012,37 @@ static void world_lights_update(void)
 
 static void draw_prop(const Prop *p, MATRIX view)
 {
-    Xf x = xf_world(view, true);
-    xf_translate(&x, p->pos);
-    if (p->rx != 0.0f) xf_rotx(&x, p->rx);
-    if (p->rz != 0.0f) xf_rotz(&x, p->rz);
+    Xf x = { .m = mx_then(p->local, view), .r = p->rot, .p = p->pos, .s = 1.0f, .lib = true, .vs = false };
     if (p->type == PR_CYL) gl_cyl(&x, v3(0, 0, 0), p->dim.x, p->dim.y, p->dim.z, p->col, p->sides, p->top, 0);
     else gl_box(&x, v3(0, 0, 0), p->dim, p->col, p->type == PR_GLOW ? 1 : 0);
+}
+static bool prop_batchable(const Prop *p)
+{
+    V3 d = vsub(p->pos, g_cam);
+    return p->rad <= 1.5f && vdot(d, g_fwd) - p->rad >= 1.0f;
+}
+static void prop_batch_flush(MATRIX view)
+{
+    g_prop_batch = false;
+    if (g_prop_quad_n > 0) {
+        t3_set_matrix(&view);
+        tiny3d_SetPolygon(TINY3D_QUADS);
+        for (int i = 0; i < g_prop_quad_n; i++) {
+            tiny3d_VertexPos(g_prop_quads[i].x, g_prop_quads[i].y, g_prop_quads[i].z);
+            tiny3d_VertexColor(g_prop_quads[i].c);
+        }
+        tiny3d_End();
+    }
+    if (g_prop_tri_n > 0) {
+        t3_set_matrix(&view);
+        tiny3d_SetPolygon(TINY3D_TRIANGLES);
+        for (int i = 0; i < g_prop_tri_n; i++) {
+            tiny3d_VertexPos(g_prop_tris[i].x, g_prop_tris[i].y, g_prop_tris[i].z);
+            tiny3d_VertexColor(g_prop_tris[i].c);
+        }
+        tiny3d_End();
+    }
+    g_prop_quad_n = g_prop_tri_n = 0;
 }
 
 /* Tiny3D nao faz clipping no plano near: vertice atras da camera (w<0) estica o poligono
@@ -1006,7 +1091,7 @@ static void draw_ground(MATRIX view)
             gc[i][j] = pack_rgba(shade_world(v3(x, 0, z), v3(0, 1, 0), vmul(base, var)), 1.0f);
         }
     MATRIX m = view;
-    tiny3d_SetMatrixModelView(&m);
+    t3_set_matrix(&m);
     g_bo = 0;
     for (int i = 0; i < GT; i++)
         for (int j = 0; j < GT; j++) {
@@ -1031,7 +1116,7 @@ static void draw_ground(MATRIX view)
 static void draw_sky(float yaw, float pitch, float roll, float zoom)
 {
     MATRIX m = build_view(v3(0, 0, 0), yaw, pitch, roll, zoom);     /* so rotacao: o ceu acompanha a camera */
-    tiny3d_SetMatrixModelView(&m);
+    t3_set_matrix(&m);
     unsigned sc = pack_rgba(vlerp(FOG_COL, v3(0.80f, 0.85f, 1.0f), 0.40f), 1.0f);   /* estrelas esmaecidas pela nevoa */
     g_bo = 0;
     for (int i = 0; i < g_nstars; i++)
@@ -1087,7 +1172,19 @@ static void barrel_flame(int bi, MATRIX view)
 static void draw_world(MATRIX view)
 {
     draw_ground(view);
-    for (int i = 0; i < g_nprops; i++) draw_prop(&g_props[i], view);
+    g_prop_quad_n = g_prop_tri_n = 0;
+    g_wclip = false;
+    g_prop_batch = true;
+    for (int i = 0; i < g_nprops; i++) {
+        Prop *p = &g_props[i];
+        if (!cull_ok(&(Xf){ .vs = false }, p->pos, p->rad)) continue;
+        if (!prop_batchable(p)) {
+            prop_batch_flush(view);
+            draw_prop(p, view);
+            g_prop_batch = true;
+        } else draw_prop(p, view);
+    }
+    prop_batch_flush(view);
     for (int i = 0; i < g_nbarrel; i++) barrel_flame(i, view);
 }
 
@@ -1236,8 +1333,14 @@ static bool ray_obb(const PartBox *b, V3 o, V3 d, float *tout)
 }
 
 typedef struct { float t; int zi, part; V3 pt; } Hit;      /* zi = -1: cenario */
+static bool g_zboxes_valid;
+static void zombies_collect(void);
 static bool cast_ray(V3 o, V3 d, Hit *hit)
 {
+    if (!g_zboxes_valid) {
+        zombies_collect();
+        g_zboxes_valid = true;
+    }
     float best = 80.0f; bool found = false;
     hit->zi = -1; hit->part = -1;
     for (int i = 0; i < g_nsolids; i++) {
@@ -2301,7 +2404,7 @@ static void draw_shadows(MATRIX view)
 {
     if (!g_shtex) return;
     MATRIX m = view;
-    tiny3d_SetMatrixModelView(&m);
+    t3_set_matrix(&m);
     tiny3d_SetTextureWrap(0, g_shoff, 64, 64, 64 * 4, TINY3D_TEX_FORMAT_A8R8G8B8, TEXTWRAP_CLAMP, TEXTWRAP_CLAMP, TEXTURE_LINEAR);
     g_bo = 0;
     /* a lua esta em (-60,55,30): a sombra cai para o lado oposto */
@@ -2631,11 +2734,10 @@ static void gun_pose(float dt)
 /* ------------------------------------------------------------------------ */
 enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD };
 static int g_state = ST_TITLE;
-static float g_cyaw, g_cpitch, g_croll, g_zoom = 1.0f;
-
 static void game_reset(void)
 {
     memset(g_z, 0, sizeof g_z); memset(g_fx, 0, sizeof g_fx);
+    g_zboxes_valid = false;
     P.x = 0; P.z = 6; P.yaw = 0; P.pitch = 0; P.hp = 100; P.hurtT = 0; P.pts = 500; g_peakPts = 500; P.bob = 0;
     powerup_reset(); memset(g_gib, 0, sizeof g_gib);
     g_wave = 0; g_toSpawn = 0; g_brk = 3.0f; g_kills = 0; g_spawnT = 0; g_shake = 0; g_hurtV = 0; g_hitmark = 0; g_msgT = 0; g_survT = 0; g_ptsLast = -1; g_ptsDelta = 0; g_ptsDeltaT = -99.0f;
@@ -2655,6 +2757,7 @@ static void camera_update(void)
     float cp = cosf(g_cpitch);
     g_fwd = v3(-sinf(g_cyaw) * cp, sinf(g_cpitch), -cosf(g_cyaw) * cp);
     g_zoom = tanf(0.5f * T3D_BASE_FOV_DEG * PI_F / 180.0f) / tanf(0.5f * g_fov * PI_F / 180.0f);
+    update_cull_basis();
 }
 
 static void powerup_pick(int type)
@@ -2720,6 +2823,7 @@ static void powerup_draw(MATRIX view)
 
 static void update_play(float dt, const Input *in)
 {
+    g_zboxes_valid = false;
     g_tt += dt;
     {   /* gemidos dos zumbis (mesma logica do HTML: a cada 3-8 s, volume por distancia) */
         static float gt = 3.0f; gt -= dt;
@@ -2832,7 +2936,6 @@ static void update_play(float dt, const Input *in)
         }
     }
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_update(&g_z[i], dt);
-    zombies_collect();
     powerup_update(dt); gib_update(dt);
     if (g_msgT > 0) g_msgT -= dt;
     if (g_survT > 0) g_survT -= dt;
@@ -3107,11 +3210,13 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
            Nesse caso desenha o triangulo (custa so alguns triangulos extras). */
         V3 na = vadd(vadd(r3_app(&x->r, v3(f[5], f[6], f[7])), r3_app(&x->r, v3(f[13], f[14], f[15]))),
                      r3_app(&x->r, v3(f[21], f[22], f[23])));
-        if (vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
+        bool backface = vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f;
+        if (backface && !(x->vs && g_gun_show_backfaces)) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
             V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
+            if (backface && x->vs && g_gun_show_backfaces) nw = vmul(nw, -1.0f);
             in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
             in[k].c = pack_rgba(x->vs ? shade_view(nw, v3(1.0f, 1.0f, 1.0f)) : shade_world(pw[k], nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
             d[k] = x->vs ? -pw[k].z : vdot(vsub(pw[k], g_cam), g_fwd);
@@ -3624,7 +3729,7 @@ static void kn_draw(const Xf *x)
 {
     if (!g_nkf) kn_build();
     V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
-    tiny3d_SetMatrixModelView((MATRIX *)&x->m); g_cx = x;
+    t3_set_matrix(&x->m); g_cx = x;
     unsigned col[KN_MAXF]; unsigned char vis[KN_MAXF]; int nq = 0, nt = 0;
     for (int i = 0; i < g_nkf; i++) {
         const KFace *f = &g_kf[i];
@@ -3686,6 +3791,7 @@ static void draw_wall_m87(MATRIX view)
 static void draw_gun(void)
 {
     g_vtx_world = g_vtx; g_vtx = 0;              /* a arma tem orcamento proprio (modelo detalhado) */
+    g_gun_show_backfaces = rl >= 0 || sS != 0 || mS != 0;
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
@@ -3714,6 +3820,7 @@ static void draw_gun(void)
         gl_box(&g, v3(0, 0.010f, 0.200f), v3(0.025f, 0.027f, 0.060f), slv, 0);
     }
     g_nearcull = false; g_t3buf = false;
+    g_gun_show_backfaces = false;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -14827,7 +14934,7 @@ static void hud_begin(void)
 {
     MATRIX id = MatrixIdentity();
     tiny3d_Project2D();
-    tiny3d_SetMatrixModelView(&id);
+    t3_set_matrix(&id);
 }
 
 static void hud_play(void)
@@ -15060,6 +15167,7 @@ static void title_camera(void)
     g_cyaw = g_tt * 0.12f; g_cpitch = -0.04f; g_croll = 0;
     g_fwd = v3(-sinf(g_cyaw) * cosf(g_cpitch), sinf(g_cpitch), -cosf(g_cyaw) * cosf(g_cpitch));
     g_zoom = tanf(0.5f * T3D_BASE_FOV_DEG * PI_F / 180.0f) / tanf(0.5f * FOV_HIP * PI_F / 180.0f);
+    update_cull_basis();
     g_flash = 0;
 }
 

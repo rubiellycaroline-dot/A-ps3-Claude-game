@@ -748,12 +748,12 @@ typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool
 typedef struct { V3 mn, mx; } Aabb;
 typedef struct { float x, z, hx, hz; } Col;
 
-#define MAX_PROPS  340
+#define MAX_PROPS  420
 #define MAX_COLS   64
 static Prop g_props[MAX_PROPS];   static int g_nprops;
 static Aabb g_solids[MAX_PROPS];  static int g_nsolids;
 static Col  g_cols[MAX_COLS];     static int g_ncols;
-static int  g_barrel_flame[3];    static int g_nbarrel;
+static V3   g_barrel_pos[3];      static int g_nbarrel;   /* boca de cada barril (chama animada desenhada a parte) */
 static V3   g_stars[160][3];      static int g_nstars;
 
 #define SHOP_X  (-14.0f)
@@ -809,11 +809,21 @@ static void lamp(float x, float z)
 }
 static void barrel(float x, float z)
 {
-    add_cyl(x, 0.48f, z, 0.35f, 0.35f, 0.95f, 0x2d3236, 12, true);
-    add_cyl(x, 0.48f, z, 0.365f, 0.365f, 0.05f, 0x1d2125, 12, false);
+    /* barril de metal enferrujado: base, barriga e topo levemente abaulados, aros e borda; brasas na boca */
+    add_cyl(x, 0.16f, z, 0.345f, 0.300f, 0.32f, 0x3b3430, 14, false);
+    add_cyl(x, 0.48f, z, 0.360f, 0.360f, 0.32f, 0x40362f, 14, false);
+    add_cyl(x, 0.795f, z, 0.320f, 0.355f, 0.31f, 0x3b3430, 14, false);
+    add_cyl(x, 0.10f, z, 0.318f, 0.318f, 0.045f, 0x17181a, 14, false);           /* aros */
+    add_cyl(x, 0.34f, z, 0.372f, 0.372f, 0.045f, 0x17181a, 14, false);
+    add_cyl(x, 0.62f, z, 0.372f, 0.372f, 0.045f, 0x17181a, 14, false);
+    add_cyl(x, 0.86f, z, 0.338f, 0.338f, 0.045f, 0x17181a, 14, false);
+    add_cyl(x, 0.955f, z, 0.335f, 0.335f, 0.035f, 0x24211f, 14, true);           /* borda */
+    add_glow(x, 0.985f, z, 0.27f, 0.012f, 0.27f, 0xc2400f);                      /* brasas */
+    add_glow(x, 0.995f, z, 0.17f, 0.012f, 0.17f, 0xff9a2e);
+    add_solid(v3(x - 0.36f, 0.0f, z - 0.36f), v3(x + 0.36f, 0.97f, z + 0.36f));
     add_col(x, z, 0.35f, 0.35f);
-    g_barrel_flame[g_nbarrel++] = add_glow(x, 1.05f, z, 0.2f, 0.12f, 0.2f, 0xff8a2a);
-    add_light(x, 1.3f, z, v3(1.0f, 0.48f, 0.13f), 0.75f, 12.0f);
+    g_barrel_pos[g_nbarrel++] = v3(x, 1.0f, z);
+    add_light(x, 1.3f, z, v3(1.0f, 0.48f, 0.13f), 0.85f, 13.0f);
 }
 static void tree(float x, float z)
 {
@@ -1036,16 +1046,36 @@ static void draw_sky(float yaw, float pitch, float roll, float zoom)
     batch_close();
 }
 
+/* chama do barril: 7 linguas (1 central alta + 6 ao redor) que balancam e mudam de altura; cada lingua tem 3 faixas
+   (vermelho-laranja, laranja-amarelo, ponta amarelo-claro) sem luz (emissivas), entao brilham na nevoa */
+static void barrel_flame(int bi, MATRIX view)
+{
+    V3 bp = g_barrel_pos[bi];
+    if (vlen(vsub(bp, g_cam)) > 55.0f) return;
+    static const V3 cA = { 1.0f, 0.27f, 0.03f }, cB = { 1.0f, 0.55f, 0.07f }, cC = { 1.0f, 0.88f, 0.42f };
+    for (int k = 0; k < 7; k++) {
+        float ph = g_tt * (8.0f + k * 1.1f) + k * 2.3f + bi * 1.9f;
+        float fl = 0.5f + 0.5f * sinf(ph) * 0.65f + 0.35f * sinf(ph * 2.4f + (float)k);
+        float big = k == 0 ? 1.0f : 0.62f;
+        float hgt = (0.34f + 0.30f * big) * (0.72f + 0.45f * clampf(fl, 0.0f, 1.0f));
+        float rw = (k == 0 ? 0.115f : 0.08f);
+        float ang = (float)k * (TAU_F / 6.0f) + g_tt * 0.4f, off = k == 0 ? 0.0f : 0.15f + 0.03f * sinf(ph);
+        Xf x = xf_world(view, true);
+        xf_translate(&x, v3(bp.x + cosf(ang) * off, bp.y, bp.z + sinf(ang) * off));
+        xf_rotz(&x, 0.16f * sinf(ph * 0.9f) + (k ? cosf(ang) * -0.12f : 0.0f));
+        xf_rotx(&x, 0.16f * sinf(ph * 1.1f + 1.0f) + (k ? sinf(ang) * 0.12f : 0.0f));
+        float h1 = hgt * 0.45f, h2 = hgt * 0.35f, h3 = hgt * 0.20f;
+        gl_cyl(&x, v3(0, h1 * 0.5f, 0), rw * 0.72f, rw, h1, cA, 8, false, 1);
+        gl_cyl(&x, v3(0, h1 + h2 * 0.5f, 0), rw * 0.40f, rw * 0.72f, h2, cB, 8, false, 1);
+        gl_cyl(&x, v3(0, h1 + h2 + h3 * 0.5f, 0), rw * 0.04f, rw * 0.40f, h3, cC, 6, false, 1);
+    }
+}
+
 static void draw_world(MATRIX view)
 {
     draw_ground(view);
     for (int i = 0; i < g_nprops; i++) draw_prop(&g_props[i], view);
-    /* chamas dos barris tremulando */
-    for (int i = 0; i < g_nbarrel; i++) {
-        Prop *p = &g_props[g_barrel_flame[i]];
-        p->dim.y = 0.10f + 0.07f * (0.5f + 0.5f * sinf(g_tt * 13.0f + i * 2.0f));
-        p->dim.x = p->dim.z = 0.17f + 0.04f * sinf(g_tt * 9.0f + i);
-    }
+    for (int i = 0; i < g_nbarrel; i++) barrel_flame(i, view);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1065,8 +1095,8 @@ static int g_round_banner_num = 0;
 
 static void set_msg(const char *s, float t) { snprintf(g_msg, sizeof g_msg, "%s", s); g_msgT = t; }
 
-typedef struct { V3 p, v; float life, size; V3 col; } Fx;
-#define MAX_FX 110
+typedef struct { V3 p, v; float life, size; V3 col; bool emis; float gs; } Fx;   /* gs: escala da gravidade */     /* emis: sem luz (chamas) */
+#define MAX_FX 360
 static Fx g_fx[MAX_FX];
 
 static void fx_burst(V3 p, int n, V3 col, float spd, float size)
@@ -1077,7 +1107,48 @@ static void fx_burst(V3 p, int n, V3 col, float spd, float size)
         if (!f) return;
         f->p = p;
         f->v = v3((frand() - 0.5f) * spd, frand() * spd * 0.8f, (frand() - 0.5f) * spd);
-        f->life = 0.5f + frand() * 0.6f; f->col = col; f->size = size;
+        f->life = 0.5f + frand() * 0.6f; f->col = col; f->size = size; f->emis = false; f->gs = 1.0f;
+    }
+}
+/* uma chama: sobe, brilha (sem luz) e encolhe ate sumir; ~25% sao fumaca escura */
+static void fx_flame(V3 p)
+{
+    Fx *f = NULL;
+    for (int k = 0; k < MAX_FX; k++) if (g_fx[k].life <= 0) { f = &g_fx[k]; break; }
+    if (!f) return;
+    float r = frand();
+    f->p = p; f->v = v3((frand() - 0.5f) * 0.7f, 2.0f + frand() * 1.6f, (frand() - 0.5f) * 0.7f);
+    f->life = 0.35f + frand() * 0.35f; f->emis = true; f->gs = 0.6f;
+    if (r < 0.25f) { f->col = v3(0.14f, 0.14f, 0.15f); f->size = 0.07f; f->life += 0.25f; }
+    else if (r < 0.60f) { f->col = v3(1.0f, 0.78f, 0.12f); f->size = 0.06f + frand() * 0.04f; }
+    else { f->col = v3(1.0f, 0.38f, 0.04f); f->size = 0.07f + frand() * 0.05f; }
+}
+/* faisca do barril: pontinho brilhante que sobe e se apaga; fumaca: bolota escura que sobe devagar */
+static void fx_spark(V3 p)
+{
+    Fx *f = NULL;
+    for (int k = 0; k < MAX_FX; k++) if (g_fx[k].life <= 0) { f = &g_fx[k]; break; }
+    if (!f) return;
+    f->p = p; f->v = v3((frand() - 0.5f) * 1.6f, 1.6f + frand() * 1.6f, (frand() - 0.5f) * 1.6f);
+    f->life = 0.8f + frand() * 0.8f; f->col = frand() < 0.5f ? v3(1.0f, 0.62f, 0.15f) : v3(1.0f, 0.85f, 0.35f);
+    f->size = 0.018f + frand() * 0.014f; f->emis = true; f->gs = 0.30f;
+}
+static void fx_smoke(V3 p)
+{
+    Fx *f = NULL;
+    for (int k = 0; k < MAX_FX; k++) if (g_fx[k].life <= 0) { f = &g_fx[k]; break; }
+    if (!f) return;
+    f->p = p; f->v = v3((frand() - 0.5f) * 0.5f, 0.9f + frand() * 0.6f, (frand() - 0.5f) * 0.5f);
+    float g = 0.10f + frand() * 0.07f;
+    f->life = 1.5f + frand() * 0.9f; f->col = v3(g, g, g + 0.01f); f->size = 0.08f + frand() * 0.07f; f->emis = true; f->gs = 0.0f;
+}
+static void barrel_fx(float dt, float px, float pz)
+{
+    for (int i = 0; i < g_nbarrel; i++) {
+        V3 b = g_barrel_pos[i];
+        if (hypotf(b.x - px, b.z - pz) > 45.0f) continue;
+        if (frand() < dt * 10.0f) fx_spark(v3(b.x + (frand() - 0.5f) * 0.4f, b.y + 0.3f, b.z + (frand() - 0.5f) * 0.4f));
+        if (frand() < dt * 5.0f) fx_smoke(v3(b.x + (frand() - 0.5f) * 0.3f, b.y + 0.7f, b.z + (frand() - 0.5f) * 0.3f));
     }
 }
 static void fx_update(float dt)
@@ -1085,7 +1156,7 @@ static void fx_update(float dt)
     for (int i = 0; i < MAX_FX; i++) {
         Fx *f = &g_fx[i];
         if (f->life <= 0) continue;
-        f->life -= dt; f->v.y -= 9.0f * dt;
+        f->life -= dt; f->v.y -= 9.0f * dt * f->gs;
         f->p = vadd(f->p, vmul(f->v, dt));
         if (f->p.y < 0.03f) { f->p.y = 0.03f; f->v = v3(0, 0, 0); }
     }
@@ -1097,7 +1168,8 @@ static void fx_draw(MATRIX view)
         if (f->life <= 0) continue;
         Xf x = xf_world(view, true);
         xf_translate(&x, f->p);
-        gl_box(&x, v3(0, 0, 0), v3(f->size, f->size, f->size), f->col, 0);
+        float sz = f->emis ? f->size * clampf(f->life * 2.8f, 0.25f, 1.0f) : f->size;
+        gl_box(&x, v3(0, 0, 0), v3(sz, sz, sz), f->col, f->emis ? 1 : 0);
     }
 }
 
@@ -1118,10 +1190,11 @@ typedef struct {
     bool sev[PT_COUNT];
     float ld[PT_COUNT];
     int st, id;
-    V3 pos; float yaw, hp, ph, rise, flinch, atkT, dieT, stuck, side, sideT, t0, sp, crawlK, hw, tw, scale;
+    V3 pos; float yaw, hp, ph, rise, flinch, atkT, dieT, stuck, side, sideT, t0, sp, crawlK, hw, tw, scale, burn;
     V3 skin, shirt, pants;
     ZPose q;
     PartBox pb[PB_MAX]; int npb;
+    bool rag; float rv[18];                       /* ragdoll: velocidades das juntas + deslize do corpo */
 } Zombie;
 static Zombie g_z[MAX_Z];
 static int g_zid;
@@ -1234,6 +1307,7 @@ static void zombie_hit(Zombie *z, int part, V3 pt, float scale, bool quiet)
     }
     if (z->hp <= 0) {
         z->dead = true; z->dieT = 0; g_kills++;
+        if (z->burn > 0.0f) z->burn = 1.8f;                    /* morreu em chamas: cadaver continua queimando */
         SFX(SND_KILL, 1.0f);
         bool hs = part == PT_HEAD;
         add_pts(hs ? 100 : 60);
@@ -1275,24 +1349,64 @@ static void zombie_spawn(void)
     fx_burst(v3(best.x, 0.1f, best.z), 14, hex3(0x4a3f30), 3.0f, 0.05f);
 }
 
+/* ---- RAGDOLL leve: ao morrer cada junta vira uma mola amortecida (membros balancam e quicam) ---- */
+#define RAG_N 17
+static void zombie_ragdoll(Zombie *z, float dt)
+{
+    ZPose *q = &z->q;
+    if (dt > 0.05f) dt = 0.05f;
+    float *jp[RAG_N] = { &q->bd_rx, &q->bd_py, &q->bd_pz, &q->t_rx, &q->t_rz, &q->h_rx, &q->h_rz,
+                         &q->sh_rx[0], &q->sh_rx[1], &q->sh_rz[0], &q->sh_rz[1], &q->fo_rx[0], &q->fo_rx[1],
+                         &q->hp_rx[0], &q->hp_rx[1], &q->kn_rx[0], &q->kn_rx[1] };
+    const float tg[RAG_N] = { z->crawl ? 1.45f : -1.45f, 0.16f, z->crawl ? -0.8f : 0.85f, 0.0f, 0.0f, 0.15f, 0.0f,
+                              0.3f, 0.3f, -0.55f, 0.55f, -0.2f, -0.2f, 0.0f, 0.0f, 0.0f, 0.0f };
+    static const float K[RAG_N] = { 38, 60, 30, 20, 16, 14, 14, 14, 14, 12, 12, 12, 12, 16, 16, 16, 16 };
+    static const float C[RAG_N] = { 6.5f, 10, 8, 4, 3, 2.5f, 2.5f, 2.8f, 2.8f, 2.4f, 2.4f, 2.2f, 2.2f, 3, 3, 3, 3 };
+    if (!z->rag) {                                         /* impulso inicial da morte */
+        z->rag = true;
+        float s = 1.0f + (z->headGone ? 0.4f : 0.0f);
+        for (int i = 0; i < RAG_N; i++) z->rv[i] = (frand() - 0.5f) * 8.0f * s * (i >= 3 ? 1.0f : 0.25f);
+        z->rv[0] = z->crawl ? 1.5f : -3.4f;                /* o corpo despenca */
+        z->rv[9] -= 3.0f; z->rv[10] += 3.0f;               /* bracos abrem */
+        z->rv[5] += z->headGone ? -4.0f : -1.5f;           /* cabeca balanca */
+        z->rv[17] = 2.0f + frand() * 1.2f;                 /* deslize para longe do jogador */
+    }
+    for (int i = 0; i < RAG_N; i++) {
+        float a = K[i] * (tg[i] - *jp[i]) - C[i] * z->rv[i];
+        z->rv[i] += a * dt;
+        *jp[i] += z->rv[i] * dt;
+    }
+    if (z->rv[17] > 0.03f) {
+        float ax = z->pos.x - P.x, az = z->pos.z - P.z, al = hypotf(ax, az);
+        if (al > 0.01f) { z->pos.x += ax / al * z->rv[17] * dt; z->pos.z += az / al * z->rv[17] * dt; }
+        z->rv[17] -= z->rv[17] * 4.5f * dt;
+    }
+}
+
 static void zombie_update(Zombie *z, float dt)
 {
     ZPose *q = &z->q;
     if (z->dead) {
         z->dieT += dt;
-        float g = minf_(1.0f, dt * 6.0f);
-        q->bd_rx += ((z->crawl ? 1.45f : -1.45f) - q->bd_rx) * g;
-        q->bd_pz += ((z->crawl ? -0.8f : 0.85f) - q->bd_pz) * g;
-        q->bd_py += (0.16f - q->bd_py) * g;
-        for (int k = 0; k < 2; k++) {
-            q->sh_rx[k] += (0.3f - q->sh_rx[k]) * g;
-            q->fo_rx[k] += (-0.2f - q->fo_rx[k]) * g;
-            q->hp_rx[k] *= 1 - g; q->kn_rx[k] *= 1 - g;
+        zombie_ragdoll(z, dt);
+        if (z->burn > 0.0f) {                              /* cadaver ainda em chamas */
+            z->burn -= dt;
+            if (frand() < dt * 18.0f) fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.9f, 0.15f + frand() * 0.3f, z->pos.z + (frand() - 0.5f) * 0.9f));
         }
-        q->t_rx *= 1 - g;
         if (z->dieT > 6.0f) z->pos.y -= dt * 0.25f;
         if (z->dieT > 9.0f) z->used = false;
         return;
+    }
+    if (z->burn > 0.0f) {                                  /* em chamas (bomba): cambaleia, nao ataca e morre queimado */
+        z->burn -= dt; z->flinch = 1.0f;
+        if (hypotf(P.x - z->pos.x, P.z - z->pos.z) < 40.0f && frand() < dt * 26.0f)
+            fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.5f, 0.2f + frand() * 1.5f, z->pos.z + (frand() - 0.5f) * 0.5f));
+        if (z->burn <= 0.0f) {
+            z->dead = true; z->dieT = 0; z->burn = 1.8f; g_kills++;
+            SFX(SND_KILL, 0.6f);
+            fx_burst(v3(z->pos.x, 0.9f, z->pos.z), 8, hex3(0x1a1a1a), 2.5f, 0.05f);
+            return;
+        }
     }
     float t = g_tt + z->t0;
     float dx = P.x - z->pos.x, dz = P.z - z->pos.z, d = hypotf(dx, dz);
@@ -1308,7 +1422,7 @@ static void zombie_update(Zombie *z, float dt)
         if (d < 1.15f || (z->st == ZS_ATK && d < 1.4f)) {
             z->st = ZS_ATK;
             z->atkT += dt / (z->crawl ? 1.4f : 1.1f);
-            if (z->atkT >= 0.55f && !z->hitDone) { z->hitDone = true; if (d < 1.7f) player_hurt(z->crawl ? 15.0f : 22.0f); }
+            if (z->atkT >= 0.55f && !z->hitDone) { z->hitDone = true; if (z->burn > 0.0f) {} else if (d < 1.7f) player_hurt(z->crawl ? 15.0f : 22.0f); }
             if (z->atkT >= 1.0f) { z->atkT = 0; z->hitDone = false; }
         } else {
             z->st = ZS_WALK; z->atkT = 0; z->hitDone = false;
@@ -1406,7 +1520,12 @@ static void zpart(Zombie *z, const Xf *x, bool draw, int id, V3 c, V3 h, V3 col)
 static void zombie_walk(Zombie *z, Xf root, bool draw)
 {
     const ZPose *q = &z->q;
-    const V3 skin = z->skin, shirt = z->shirt, pants = z->pants;
+    V3 skin = z->skin, shirt = z->shirt, pants = z->pants;
+    if (z->burn > 0.0f) {                                   /* em chamas: escurece e brilha em brasa */
+        float fl = 0.5f + 0.5f * sinf(g_tt * 22.0f + z->t0 * 9.0f), kk = z->dead ? 0.40f : 0.70f;
+        V3 em = v3(0.55f * fl, 0.16f * fl, 0.02f);
+        skin = vadd(vmul(skin, kk), em); shirt = vadd(vmul(shirt, kk), em); pants = vadd(vmul(pants, kk), vmul(em, 0.6f));
+    }
     const V3 eye = hex3(0xffd23a);
     if (!draw) z->npb = 0;                 /* so a coleta (nao o desenho) refaz as caixas */
     Xf r = root;
@@ -1425,34 +1544,27 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     if (!z->headGone) {
         Xf hd = tor;
         xf_translate(&hd, v3(0, 0.9f, 0)); xf_rotx(&hd, q->h_rx); xf_roty(&hd, q->h_ry); xf_rotz(&hd, q->h_rz);
-        if (draw) {   /* cabeca: bloco arredondado (cantos suaves) como na referencia + olhos redondos que brilham */
-            static float hp_[16][2]; static bool hp_ok;
-            if (!hp_ok) {                          /* retangulo 0.37 x 0.40 com cantos de raio 0.075 (anti-horario) */
-                const float hx = 0.185f, hy = 0.20f, rr = 0.075f;
-                for (int k = 0; k < 4; k++) {
-                    float ccx = (k == 0 || k == 3) ? hx - rr : -(hx - rr), ccy = (k < 2) ? hy - rr : -(hy - rr);
-                    for (int t = 0; t < 4; t++) {
-                        float an = (k * 90.0f + t * 30.0f) * PI_F / 180.0f;
-                        hp_[k * 4 + t][0] = ccx + rr * cosf(an); hp_[k * 4 + t][1] = ccy + rr * sinf(an);
-                    }
-                }
-                hp_ok = true;
-            }
-            gl_prism(&hd, hp_, 16, 0.30f, 0.0f, skin, 0);
-            gl_box(&hd, v3(0, 0, 0), v3(0.150f, 0.168f, 0.178f), skin, 0);   /* frente/costas levemente chanfradas */
-            /* olhos: quanto mais dentro da nevoa, maior e mais forte o brilho (facilita ver de longe) */
+        if (draw) {   /* cabeca: cilindro baixo com bordas arredondadas (estilo da referencia) + olhos redondos que brilham */
             float dxz = hypotf(z->pos.x - g_cam.x, z->pos.z - g_cam.z);
+            /* perfil (y, raio): cilindro baixo, ombros do topo arredondados e base mais estreita */
+            static const float pr[7][2] = { { -0.200f, 0.108f }, { -0.172f, 0.152f }, { -0.130f, 0.178f }, { 0.110f, 0.192f },
+                                            { 0.158f, 0.178f }, { 0.185f, 0.140f }, { 0.200f, 0.095f } };
+            int hsd = dxz < 18.0f ? 14 : 9;                     /* menos lados quando longe */
+            for (int k = 0; k < 6; k++)
+                gl_cyl(&hd, v3(0, (pr[k][0] + pr[k + 1][0]) * 0.5f, 0), pr[k + 1][1], pr[k][1], pr[k + 1][0] - pr[k][0],
+                       skin, hsd, k == 0 || k == 5, 0);
+            /* olhos: quanto mais dentro da nevoa, maior e mais forte o brilho (facilita ver de longe) */
             float qf = fog_dens() * dxz, fb = 1.0f - expf(-qf * qf);
             V3 ec = vlerp(eye, v3(1.0f, 1.0f, 0.62f), fb * 0.6f);
             if (z->dead) ec = vmul(ec, 0.3f);
             bool run = z->sp > 2.2f;
             for (int e = -1; e <= 1; e += 2) {
-                gl_disc(&hd, v3(e * 0.065f, 0.05f, 0.1805f), 0.026f * (1.0f + 0.5f * fb), ec, 1.0f, 1.0f, 10);
+                gl_disc(&hd, v3(e * 0.065f, 0.05f, 0.189f), 0.026f * (1.0f + 0.5f * fb), ec, 1.0f, 1.0f, 10);
                 if (!z->dead && dxz < 70.0f && g_neg < NEG_MAX - 1) {
                     float rb = run ? 1.25f : 1.0f;
                     V3 hc = vlerp(hex3(0xffc21a), v3(1.0f, 0.98f, 0.55f), fb * 0.5f);
-                    g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.065f, 0.05f, 0.1815f), 0.060f * (1.0f + 1.6f * fb) * rb, hc, 0.55f + 0.30f * fb };
-                    g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.065f, 0.05f, 0.1815f), 0.130f * (1.0f + 1.8f * fb) * rb, hc, 0.16f + 0.24f * fb };
+                    g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.065f, 0.05f, 0.1905f), 0.060f * (1.0f + 1.6f * fb) * rb, hc, 0.55f + 0.30f * fb };
+                    g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.065f, 0.05f, 0.1905f), 0.130f * (1.0f + 1.8f * fb) * rb, hc, 0.16f + 0.24f * fb };
                 }
             }
         } else zpart(z, &hd, false, PT_HEAD, v3(0, 0, 0), v3(0.19f, 0.20f, 0.19f), skin);
@@ -1568,7 +1680,7 @@ typedef struct {
     float lx, ly, rx, ry;                 /* -1..1 ; ly/ry positivos = cima */
     bool fire, ads, sprint;               /* R2, L2, L3 (mantidos) */
     bool reload, swap, buy, start, torch; /* quadrado, triangulo, circulo, start, L1 (borda) */
-    bool sl, sr;                          /* direcional esq/dir (borda): ajuste da zona segura nos menus */
+    bool sl, sr, hl, hr;                  /* direcional esq/dir (borda e segurado): ajuste da zona segura nos menus */
 } Input;
 
 static float stick_axis(int v)
@@ -1594,7 +1706,7 @@ static void pad_poll(Input *in)
         if (pdata.len <= 0) {             /* sem dado novo neste quadro: mantem o que estava segurado (mira, tiro, analogicos) */
             *in = last;
             in->reload = in->swap = in->buy = in->start = in->torch = false;
-            in->sl = in->sr = false;
+            in->sl = in->sr = in->hl = in->hr = false;
             return;
         }
         unsigned m = 0;
@@ -1608,6 +1720,7 @@ static void pad_poll(Input *in)
         unsigned e = m & ~prev; prev = m;
         in->reload = e & 1u; in->swap = e & 2u; in->buy = e & 4u; in->start = e & 8u; in->torch = e & 16u;
         in->sl = e & 32u; in->sr = e & 64u;
+        in->hl = (m & 32u) != 0; in->hr = (m & 64u) != 0;
         in->fire = pdata.BTN_R2 != 0;
         in->ads = pdata.BTN_L2 != 0;
         in->sprint = pdata.BTN_L3 != 0;
@@ -1906,13 +2019,14 @@ static void powerup_pick(int type)
         for (int i = 0; i < MAX_Z; i++) {
             Zombie *z = &g_z[i];
             if (!z->used || z->dead) continue;
-            z->dead = true; z->dieT = 0; g_kills++;
-            fx_burst(v3(z->pos.x, 1.0f, z->pos.z), 12, BLOOD, 4.0f, 0.045f);
+            z->burn = 2.0f + frand() * 2.2f;                    /* pega fogo e morre em 2 a 4 s */
+            z->flinch = 1.0f;
+            for (int k = 0; k < 6; k++) fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.6f, 0.3f + frand() * 1.4f, z->pos.z + (frand() - 0.5f) * 0.6f));
         }
         g_pu_nuking = false;
         add_pts(400);
         g_nukeT = 1.0f; g_shake = 0.9f; rumble(1, 255, 0.6f);
-        set_msg("BOMBA NUCLEAR", 1.8f); SFX(SND_KILL, 1.0f); SFX(SND_BUY, 1.0f);
+        set_msg("BOMBA NUCLEAR - ELES ESTAO QUEIMANDO", 1.8f); SFX(SND_KILL, 1.0f); SFX(SND_BUY, 1.0f);
         break; }
     }
 }
@@ -2038,7 +2152,7 @@ static void update_play(float dt, const Input *in)
     } else sw = maxf_(0.0f, sw - dt * 5.5f);
     gun_pose(dt);
     world_lights_update();
-    fx_update(dt);
+    fx_update(dt); barrel_fx(dt, P.x, P.z);
 
     P.hurtT -= dt; g_hurtV = maxf_(0.0f, g_hurtV - dt * 1.2f);
     if (P.hurtT <= 0 && P.hp < 100) P.hp = minf_(100.0f, P.hp + 25.0f * dt);
@@ -2955,22 +3069,23 @@ static void draw_gun(void)
    Todo o HUD (retangulos, textos, banner da rodada) e reduzido e centralizado dentro
    de uma moldura com margem de N% de cada lado. Efeitos de tela cheia (vinheta, escurecimento,
    mira) usam g_hfull e continuam cobrindo a tela inteira. */
-static const float SAFE_PCT[5] = { 0.0f, 2.5f, 5.0f, 7.5f, 10.0f };
-static int   g_safe = 2;                                  /* padrao: 5% (recomendado para PS3) */
+#define SAFE_MAX 25
+static int   g_safe = 6;                                  /* recuo do HUD em % (0..25) alem das margens originais */
 static float g_hk = 1.0f, g_hcx = 424.0f, g_hcy = 252.5f; /* escala e centro do HUD */
 static bool  g_hfull;                                     /* true: sem transformacao (tela cheia) */
 static float g_safe_show = 4.0f;                          /* segundos mostrando a moldura de calibracao */
 /* retangulo de projeto do HUD: x 22..826, y 12..493 (margens originais do jogo) */
 static void safe_recalc(void)
 {
-    float p = SAFE_PCT[g_safe] / 100.0f, mx = SCR_W * p, my = SCR_H * p;
-    float tx0 = mx > 22.0f ? mx : 22.0f, tx1 = SCR_W - tx0;
-    float ty0 = my > 12.0f ? my : 12.0f, ty1 = SCR_H - my < 493.0f ? SCR_H - my : 493.0f;
+    float p = (float)g_safe / 100.0f, mx = SCR_W * p, my = SCR_H * p;
+    float tx0 = 22.0f + mx, tx1 = 826.0f - mx, ty0 = 12.0f + my, ty1 = 493.0f - my;
     float k = (tx1 - tx0) / 804.0f, ky = (ty1 - ty0) / 481.0f;
     if (ky < k) k = ky;
     if (k > 1.0f) k = 1.0f;
+    if (k < 0.3f) k = 0.3f;
     g_hk = k; g_hcx = (tx0 + tx1) * 0.5f; g_hcy = (ty0 + ty1) * 0.5f;
 }
+
 /* ---- config.bin na USRDIR: guarda a zona segura entre execucoes (4 bytes: 'N','M', versao, nivel) ---- */
 static char g_cfgpath[512] = "/dev_hdd0/game/NMORTA001/USRDIR/config.bin";
 static void cfg_init(const char *argv0)
@@ -2992,8 +3107,8 @@ static void cfg_load(void)
     size_t n = fread(b, 1, sizeof b, f);
     fclose(f);
     if (n < 4 || b[0] != 'N' || b[1] != 'M') return;
-    if (b[3] < 5) g_safe = b[3];
-    if (b[2] >= 2 && n >= 12) {
+    if (b[2] >= 3 && b[3] <= SAFE_MAX) g_safe = b[3];            /* v1/v2 guardavam um indice antigo: ignora */
+    if (b[2] >= 2 && n >= 12) {                          /* recordes (v2 e v3) */
         unsigned w = get32(b + 4), p = get32(b + 8);
         g_best = w > 9999u ? 0 : (int)w;
         g_bestPts = p > 99999999u ? 0 : (int)p;
@@ -3003,7 +3118,7 @@ static void cfg_save(void)
 {
     FILE *f = fopen(g_cfgpath, "wb");
     if (!f) return;
-    unsigned char b[12] = { 'N', 'M', 2, (unsigned char)g_safe };
+    unsigned char b[12] = { 'N', 'M', 3, (unsigned char)g_safe };
     put32(b + 4, (unsigned)(g_best > 0 ? g_best : 0)); put32(b + 8, (unsigned)(g_bestPts > 0 ? g_bestPts : 0));
     fwrite(b, 1, sizeof b, f);
     fclose(f);
@@ -14154,30 +14269,39 @@ static void dim_screen(float a)
 /* ajuste da zona segura nos menus: direcional ESQ/DIR; mostra a moldura por alguns segundos */
 static void safe_input(const Input *in, float dt)
 {
-    if (in->sl && g_safe > 0) { g_safe--; safe_recalc(); g_safe_show = 3.0f; cfg_save(); }
-    if (in->sr && g_safe < 4) { g_safe++; safe_recalc(); g_safe_show = 3.0f; cfg_save(); }
+    static float rep; static bool dirty;
+    int d = 0;
+    if (in->sl) { d = -1; rep = 0.40f; }
+    else if (in->sr) { d = 1; rep = 0.40f; }
+    else if (in->hl || in->hr) { rep -= dt; if (rep <= 0.0f) { d = in->hl ? -1 : 1; rep = 0.05f; } }   /* segurando repete */
+    if (d) {
+        int n = g_safe + d;
+        if (n < 0) n = 0;
+        if (n > SAFE_MAX) n = SAFE_MAX;
+        if (n != g_safe) { g_safe = n; safe_recalc(); dirty = true; }
+        g_safe_show = 3.0f;
+    }
+    if (dirty && !in->hl && !in->hr) { cfg_save(); dirty = false; }                                    /* grava ao soltar */
     if (g_safe_show > 0.0f) g_safe_show -= dt;
 }
 static void hud_safe_overlay(float y)
 {
-    if (g_safe_show > 0.0f) {                         /* moldura: faixa escura = area que a TV pode cortar */
-        bool pf = g_hfull; g_hfull = true;
-        float p = SAFE_PCT[g_safe] / 100.0f, mx = SCR_W * p, my = SCR_H * p;
+    if (g_safe_show > 0.0f) {                         /* moldura = limites reais do HUD; fora dela e o que a TV pode cortar */
+        bool pf = g_hfull; g_hfull = false;
+        float x0 = HX(22.0f), x1 = HX(826.0f), y0 = HY(12.0f), y1 = HY(493.0f);
+        g_hfull = true;
         unsigned a = (unsigned)(clampf(g_safe_show / 0.5f, 0.0f, 1.0f) * 255.0f), f = 0xffd24a00u | a, d = 0x00000000u | (a * 140u / 255u);
-        if (mx > 0.5f) {
-            rect2d(0, 0, SCR_W, my, d); rect2d(0, SCR_H - my, SCR_W, my, d);
-            rect2d(0, my, mx, SCR_H - 2 * my, d); rect2d(SCR_W - mx, my, mx, SCR_H - 2 * my, d);
-        }
-        rect2d(mx, my, SCR_W - 2 * mx, 2, f); rect2d(mx, SCR_H - my - 2, SCR_W - 2 * mx, 2, f);
-        rect2d(mx, my, 2, SCR_H - 2 * my, f); rect2d(SCR_W - mx - 2, my, 2, SCR_H - 2 * my, f);
+        rect2d(0, 0, SCR_W, y0, d); rect2d(0, y1, SCR_W, SCR_H - y1, d);
+        rect2d(0, y0, x0, y1 - y0, d); rect2d(x1, y0, SCR_W - x1, y1 - y0, d);
+        rect2d(x0, y0, x1 - x0, 2, f); rect2d(x0, y1 - 2, x1 - x0, 2, f);
+        rect2d(x0, y0, 2, y1 - y0, f); rect2d(x1 - 2, y0, 2, y1 - y0, f);
         g_hfull = pf;
     }
-    char b[64]; int t10 = (int)(SAFE_PCT[g_safe] * 10.0f + 0.5f);
-    if (t10 % 10 == 0) snprintf(b, sizeof b, "< ZONA SEGURA DO HUD: %d%% >", t10 / 10);
-    else snprintf(b, sizeof b, "< ZONA SEGURA DO HUD: %d,%d%% >", t10 / 10, t10 % 10);
+    char b[64];
+    snprintf(b, sizeof b, "< ZONA SEGURA DO HUD: %d%% >", g_safe);
     text_c(SCR_W * 0.5f, y, 11, 15, 0xd8c88aff, b);
     if (g_safe_show > 0.0f)
-        text_c(SCR_W * 0.5f, y + 20, 10, 13, 0xb4b4b4ffu, "DIRECIONAL ESQ/DIR AJUSTA - TUDO DENTRO DA MOLDURA FICA VISIVEL NA TV");
+        text_c(SCR_W * 0.5f, y + 20, 10, 13, 0xb4b4b4ffu, "ESQ/DIR AJUSTA (SEGURE PARA IR RAPIDO) - A MOLDURA TEM QUE FICAR VISIVEL NA TV");
 }
 
 /* Teclas estilizadas do DualShock: desenhadas em 2D para nao exigir
@@ -14369,6 +14493,7 @@ int main(int argc, char *argv[])
         switch (g_state) {
         case ST_TITLE:
             g_tt += dt; title_camera(); world_lights_update(); safe_input(&in, dt);
+            fx_update(dt); barrel_fx(dt, g_cam.x, g_cam.z);
             if (in.start) { game_reset(); g_state = ST_PLAY; }
             break;
         case ST_PLAY:
@@ -14380,7 +14505,7 @@ int main(int argc, char *argv[])
             if (in.start) g_state = ST_PLAY;
             break;
         default:   /* ST_DEAD: mundo continua vivo ao fundo */
-            g_tt += dt; fx_update(dt); g_hurtV = maxf_(g_hurtV, 0.6f);
+            g_tt += dt; fx_update(dt); barrel_fx(dt, P.x, P.z); g_hurtV = maxf_(g_hurtV, 0.6f);
             for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_update(&g_z[i], dt);
             if (in.start) { game_reset(); g_state = ST_PLAY; }
             break;

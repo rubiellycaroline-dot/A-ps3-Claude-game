@@ -1188,6 +1188,8 @@ typedef struct {
 typedef struct {
     bool used, dead, crawl, limp, armDrop, hitDone, headGone;
     bool sev[PT_COUNT];
+    bool armCut[2], neckGone;                  /* braco cortado pela metade / pescoco arrancado */
+    int bellyN, bellySide; float bellyX, bellyY;   /* ferimento da barriga (costelas): n de tiros, lado (+1 frente/-1 costas), posicao */
     float ld[PT_COUNT];
     int st, id;
     V3 pos; float yaw, hp, ph, rise, flinch, atkT, dieT, stuck, side, sideT, t0, sp, crawlK, hw, tw, scale, burn;
@@ -1254,12 +1256,25 @@ static void player_hurt(float n)
     rumble(1, (int)(80.0f + n * 6.0f), 0.16f + n * 0.007f);
 }
 
+static const V3 BONE  = { 0.89f, 0.86f, 0.77f };
+static const V3 FLESH = { 0.46f, 0.05f, 0.05f };
 static void sever_part(Zombie *z, int part, V3 pt)
 {
     z->sev[part] = true;
-    fx_burst(pt, 14, BLOOD, 4.0f, 0.04f);
-    fx_burst(pt, 3, z->skin, 3.0f, 0.09f);               /* pedaco voando */
-    if (part == PT_LEGL || part == PT_LEGR) { z->crawl = true; z->limp = false; }
+    bool leg = part == PT_LEGL || part == PT_LEGR;
+    fx_burst(pt, leg ? 30 : 16, BLOOD, leg ? 4.6f : 4.0f, 0.045f);       /* pernas: bem mais sangue */
+    if (leg) fx_burst(pt, 10, BLOOD, 1.8f, 0.08f);                       /* gotas grossas caindo */
+    fx_burst(pt, 3, z->skin, 3.0f, 0.09f);                               /* pedaco voando */
+    fx_burst(pt, 2, BONE, 2.6f, 0.04f);
+    if (leg) { z->crawl = true; z->limp = false; }
+}
+/* braco: o 1o dano forte arranca so a metade de baixo (sobra a metade de cima com o osso aparecendo) */
+static void cut_arm(Zombie *z, int part, V3 pt)
+{
+    z->armCut[part - PT_ARML] = true;
+    fx_burst(pt, 24, BLOOD, 4.2f, 0.045f);
+    fx_burst(pt, 4, z->skin, 3.2f, 0.11f);                               /* antebraco voando */
+    fx_burst(pt, 3, BONE, 2.8f, 0.04f);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1297,22 +1312,53 @@ static void zombie_hit(Zombie *z, int part, V3 pt, float scale, bool quiet)
     if (z->dead) return;
     static const float mult[PT_COUNT] = { 1.0f, HEADSHOT_MULT, 0.55f, 0.55f, 0.55f, 0.55f };
     float d = 36.0f * mult[part] * scale;
+    /* ponto do tiro no espaco local do tronco/cabeca: define a zona do PESCOCO e o lado do ferimento da barriga */
+    float lx = 0.0f, ly = 0.0f, lz = 0.0f; bool neck = false;
+    if ((part == PT_TORSO || part == PT_HEAD) && !z->headGone) {
+        for (int k = 0; k < z->npb; k++) if (z->pb[k].id == part) {
+            const PartBox *b = &z->pb[k];
+            V3 lp = vmul(r3_appT(&b->r, vsub(pt, b->p)), 1.0f / b->s);
+            lx = lp.x; ly = lp.y; lz = lp.z; break;
+        }
+        if (part == PT_TORSO && ly > 0.58f) neck = true;      /* topo do tronco = pescoco */
+        if (part == PT_HEAD && ly < -0.085f) neck = true;     /* base da cabeca = pescoco */
+    }
     if (g_instaT > 0.0f) d = z->hp + 1.0f;            /* morte instantanea */
+    if (neck && !quiet) d = z->hp + 1.0f;              /* arrancar o pescoco mata */
     z->hp -= d; z->flinch = 1.0f; g_hitmark = 0.12f;
     if (!quiet) SFX(SND_HIT, 1.0f);
     fx_burst(pt, quiet ? 3 : (part == PT_HEAD ? 14 : 7), BLOOD, 3.2f, 0.04f);
+    if (part == PT_TORSO && !neck && !quiet && z->hp > 0.0f) {      /* barriga: arranca um pedaco e mostra as costelas */
+        z->bellySide = lz >= 0.0f ? 1 : -1; z->bellyX = lx; z->bellyY = ly;
+        if (z->bellyN < 3) z->bellyN++;
+        fx_burst(pt, 12, BLOOD, 4.0f, 0.05f);
+        fx_burst(pt, 3, z->shirt, 3.0f, 0.08f);                     /* trapo da camisa */
+        fx_burst(pt, 2, BONE, 2.6f, 0.035f);
+    }
     if (part != PT_HEAD && part != PT_TORSO) {
         z->ld[part] += d;
-        if (z->ld[part] > 36.0f && !z->sev[part]) sever_part(z, part, pt);
+        if (part == PT_ARML || part == PT_ARMR) {
+            int k = part - PT_ARML;
+            if (!z->armCut[k]) { if (z->ld[part] > 36.0f) cut_arm(z, part, pt); }
+            else if (!z->sev[part] && z->ld[part] > 80.0f) sever_part(z, part, pt);   /* o toco ainda pode ser arrancado */
+        } else if (z->ld[part] > 36.0f && !z->sev[part]) sever_part(z, part, pt);
     }
     if (z->hp <= 0) {
         z->dead = true; z->dieT = 0; g_kills++;
         if (z->burn > 0.0f) z->burn = 1.8f;                    /* morreu em chamas: cadaver continua queimando */
         SFX(SND_KILL, 1.0f);
-        bool hs = part == PT_HEAD;
+        bool hs = part == PT_HEAD || neck;
         add_pts(hs ? 100 : 60);
         powerup_on_kill(z->pos);
-        if (hs) { z->headGone = true; fx_burst(pt, 28, BLOOD, 5.0f, 0.04f); }
+        if (hs) {
+            z->headGone = true;
+            if (neck) {                                          /* pescoco arrancado: jorro de sangue + cabeca voando */
+                z->neckGone = true;
+                fx_burst(pt, 38, BLOOD, 6.0f, 0.045f);
+                fx_burst(pt, 2, z->skin, 2.4f, 0.20f);
+                fx_burst(pt, 2, BONE, 3.0f, 0.04f);
+            } else fx_burst(pt, 28, BLOOD, 5.0f, 0.04f);
+        }
     } else if (!quiet) add_pts(10);
 }
 
@@ -1540,6 +1586,15 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     /* modelo identico ao HTML: torso, cabeca arredondada, bracos e pernas como UMA caixa rigida cada */
     zpart(z, &tor, draw, PT_TORSO, v3(0, 0.352f, 0), v3(0.317f, 0.352f, 0.176f), shirt);
     if (draw) gl_box(&tor, v3(0.127f, 0.436f, 0.183f), v3(0.085f, 0.10f, 0.007f), skin, 0);   /* camisa rasgada */
+    if (draw && z->bellyN > 0) {   /* barriga arrancada: borda de carne, buraco escuro e costelas (osso) na frente */
+        float zs = (float)z->bellySide, wz = 0.07f + 0.02f * (float)z->bellyN, hz = 0.085f + 0.025f * (float)z->bellyN;
+        float bx = clampf(z->bellyX, -0.317f + wz + 0.03f, 0.317f - wz - 0.03f), by = clampf(z->bellyY, hz + 0.04f, 0.60f - hz);
+        gl_box(&tor, v3(bx, by, zs * 0.186f), v3(wz + 0.03f, hz + 0.03f, 0.010f), FLESH, 0);
+        gl_box(&tor, v3(bx, by, zs * 0.198f), v3(wz, hz, 0.010f), v3(0.14f, 0.01f, 0.01f), 0);
+        for (int i = 0; i < 4; i++)
+            gl_box(&tor, v3(bx, by - hz * 0.78f + (float)i * hz * 0.52f, zs * 0.212f), v3(wz * 0.92f, 0.0085f, 0.010f), BONE, 0);
+        gl_box(&tor, v3(bx, by, zs * 0.207f), v3(0.010f, hz * 0.92f, 0.009f), BONE, 0);         /* esterno */
+    }
 
     if (!z->headGone) {
         Xf hd = tor;
@@ -1569,20 +1624,36 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
             }
         } else zpart(z, &hd, false, PT_HEAD, v3(0, 0, 0), v3(0.19f, 0.20f, 0.19f), skin);
     } else if (draw) {
-        gl_box(&tor, v3(0, 0.72f, 0), v3(0.07f, 0.03f, 0.07f), hex3(0x5a1010), 0);
+        if (z->neckGone) {          /* toco do pescoco: carne rasgada, topo vermelho e vertebra aparecendo */
+            gl_box(&tor, v3(0, 0.752f, 0), v3(0.060f, 0.050f, 0.060f), skin, 0);
+            gl_box(&tor, v3(0, 0.804f, 0), v3(0.064f, 0.010f, 0.064f), FLESH, 0);
+            gl_box(&tor, v3(0, 0.838f, 0), v3(0.018f, 0.032f, 0.018f), BONE, 0);
+        } else gl_box(&tor, v3(0, 0.72f, 0), v3(0.07f, 0.03f, 0.07f), hex3(0x5a1010), 0);
     }
 
     for (int k = 0; k < 2; k++) {
         float s = k ? 1.0f : -1.0f;
+        Xf sh = tor;
+        xf_translate(&sh, v3(s * 0.436f, 0.634f, 0)); xf_rotx(&sh, q->sh_rx[k]); xf_rotz(&sh, q->sh_rz[k]);
         if (!z->sev[PT_ARML + k]) {
-            Xf sh = tor;
-            xf_translate(&sh, v3(s * 0.436f, 0.634f, 0)); xf_rotx(&sh, q->sh_rx[k]); xf_rotz(&sh, q->sh_rz[k]);
-            zpart(z, &sh, draw, PT_ARML + k, v3(0, -0.352f, 0), v3(0.105f, 0.352f, 0.105f), skin);
+            if (z->armCut[k]) {         /* so a metade de cima: corte vermelho e um pedaco do osso para fora */
+                zpart(z, &sh, draw, PT_ARML + k, v3(0, -0.176f, 0), v3(0.105f, 0.176f, 0.105f), skin);
+                if (draw) {
+                    gl_box(&sh, v3(0, -0.356f, 0), v3(0.110f, 0.014f, 0.110f), FLESH, 0);
+                    gl_box(&sh, v3(0, -0.405f, 0), v3(0.026f, 0.050f, 0.026f), BONE, 0);
+                }
+            } else zpart(z, &sh, draw, PT_ARML + k, v3(0, -0.352f, 0), v3(0.105f, 0.352f, 0.105f), skin);
+        } else if (draw) {              /* braco arrancado inteiro: toco no ombro */
+            gl_box(&sh, v3(0, -0.012f, 0), v3(0.110f, 0.016f, 0.110f), FLESH, 0);
+            gl_box(&sh, v3(0, -0.060f, 0), v3(0.026f, 0.050f, 0.026f), BONE, 0);
         }
+        Xf hp = hips;
+        xf_translate(&hp, v3(s * 0.155f, 0, 0)); xf_rotx(&hp, q->hp_rx[k]);
         if (!z->sev[PT_LEGL + k]) {
-            Xf hp = hips;
-            xf_translate(&hp, v3(s * 0.155f, 0, 0)); xf_rotx(&hp, q->hp_rx[k]);
             zpart(z, &hp, draw, PT_LEGL + k, v3(0, -0.352f, 0), v3(0.134f, 0.352f, 0.134f), pants);
+        } else if (draw) {              /* perna arrancada: toco encharcado de sangue no quadril */
+            gl_box(&hp, v3(0, -0.012f, 0), v3(0.138f, 0.022f, 0.138f), FLESH, 0);
+            gl_box(&hp, v3(0, -0.050f, 0), v3(0.030f, 0.050f, 0.030f), BONE, 0);
         }
     }
 }
@@ -2064,6 +2135,47 @@ static void powerup_draw(MATRIX view)
     }
 }
 
+/* ---- ASSISTENCIA DE MIRA (magnetismo) -----------------------------------------------------------
+   Ao mirar (L2) ou atirar (R2), puxa de leve a mira para o TRONCO do zumbi mais perto da mira
+   (dentro de um cone) quando ha linha de visao. Quando a mira esta sobre a CABECA a forca sobe 5%,
+   puxando a mira de volta para o tronco. Fica mais fraca quando voce mexe forte no analogico. */
+#define AIM_PULL        1.6f     /* forca base: fracao do erro corrigida por segundo (puxao suave) */
+#define AIM_CONE        0.16f    /* raio de captura em radianos (~9 graus) ao redor da mira */
+#define AIM_RANGE       28.0f    /* alcance em metros */
+#define AIM_HEAD_BOOST  1.05f    /* +5% de forca quando a mira esta na cabeca */
+static void aim_assist(float dt, const Input *in)
+{
+    if (!(g_ads || in->fire) || W == 3) return;
+    V3 f = v3(-sinf(P.yaw) * cosf(P.pitch), sinf(P.pitch), -cosf(P.yaw) * cosf(P.pitch));
+    int best = -1; float bestAng = AIM_CONE; V3 bestT = v3(0, 0, 0);
+    for (int i = 0; i < MAX_Z; i++) {
+        const Zombie *z = &g_z[i];
+        if (!z->used || z->dead || z->st == ZS_RISE) continue;
+        V3 T = v3(z->pos.x, z->pos.y + 1.05f * z->scale, z->pos.z);          /* centro do tronco (reserva) */
+        for (int k = 0; k < z->npb; k++) if (z->pb[k].id == PT_TORSO) {      /* centro real do tronco, com a pose */
+            const PartBox *b = &z->pb[k];
+            T = vadd(b->p, r3_app(&b->r, vmul(b->c, b->s)));
+            break;
+        }
+        V3 dv = vsub(T, g_cam); float dist = vlen(dv);
+        if (dist > AIM_RANGE || dist < 0.6f) continue;
+        float cs = clampf(vdot(f, vmul(dv, 1.0f / dist)), -1.0f, 1.0f), ang = acosf(cs);
+        if (ang < bestAng) { bestAng = ang; best = i; bestT = T; }
+    }
+    if (best < 0) return;
+    V3 dv = vsub(bestT, g_cam); float dist = vlen(dv);
+    Hit h;                                                                   /* linha de visao ate o alvo (parede nao puxa) */
+    if (!cast_ray(g_cam, vmul(dv, 1.0f / dist), &h) || h.zi != best) return;
+    Hit hc; bool onHead = cast_ray(g_cam, f, &hc) && hc.zi == best && hc.part == PT_HEAD;
+    float k = AIM_PULL * (onHead ? AIM_HEAD_BOOST : 1.0f);
+    float stick = clampf(hypotf(in->rx, in->ry), 0.0f, 1.0f);
+    float w = 1.0f - bestAng / AIM_CONE;                                     /* mais perto da mira = mais forte */
+    float frac = clampf(k * w * (1.0f - 0.6f * stick) * dt, 0.0f, 0.35f);
+    float yt = atan2f(-dv.x, -dv.z), pt = atan2f(dv.y, hypotf(dv.x, dv.z));
+    P.yaw += wrap_pi(yt - P.yaw) * frac;
+    P.pitch = clampf(P.pitch + (pt - P.pitch) * frac, -1.45f, 1.45f);
+}
+
 static void update_play(float dt, const Input *in)
 {
     g_tt += dt;
@@ -2082,6 +2194,7 @@ static void update_play(float dt, const Input *in)
     P.yaw -= in->rx * 2.6f * sens * dt;
     P.pitch = clampf(P.pitch + (LOOK_INVERT_Y ? -1.0f : 1.0f) * in->ry * 1.8f * sens * dt, -1.45f, 1.45f);
     g_ads = in->ads && rl < 0 && sS == 0 && swT < 0 && mS == 0 && W != 3;
+    aim_assist(dt, in);
 
     float fw = in->ly, sd = in->lx, l = hypotf(fw, sd);
     if (l > 1.0f) { fw /= l; sd /= l; }
@@ -3070,20 +3183,18 @@ static void draw_gun(void)
    de uma moldura com margem de N% de cada lado. Efeitos de tela cheia (vinheta, escurecimento,
    mira) usam g_hfull e continuam cobrindo a tela inteira. */
 #define SAFE_MAX 25
-static int   g_safe = 6;                                  /* recuo do HUD em % (0..25) alem das margens originais */
+static int   g_safe = 0;                                  /* tamanho do HUD: 0% (normal) ate -25% (HUD 25% menor); guarda o modulo 0..25 */
 static float g_hk = 1.0f, g_hcx = 424.0f, g_hcy = 252.5f; /* escala e centro do HUD */
 static bool  g_hfull;                                     /* true: sem transformacao (tela cheia) */
 static float g_safe_show = 4.0f;                          /* segundos mostrando a moldura de calibracao */
 /* retangulo de projeto do HUD: x 22..826, y 12..493 (margens originais do jogo) */
 static void safe_recalc(void)
 {
-    float p = (float)g_safe / 100.0f, mx = SCR_W * p, my = SCR_H * p;
-    float tx0 = 22.0f + mx, tx1 = 826.0f - mx, ty0 = 12.0f + my, ty1 = 493.0f - my;
-    float k = (tx1 - tx0) / 804.0f, ky = (ty1 - ty0) / 481.0f;
-    if (ky < k) k = ky;
+    /* HUD reduzido de 0% ate -25% em torno do centro do retangulo de projeto (x 22..826, y 12..493) */
+    float k = 1.0f - (float)g_safe / 100.0f;
     if (k > 1.0f) k = 1.0f;
-    if (k < 0.3f) k = 0.3f;
-    g_hk = k; g_hcx = (tx0 + tx1) * 0.5f; g_hcy = (ty0 + ty1) * 0.5f;
+    if (k < 0.75f) k = 0.75f;
+    g_hk = k; g_hcx = (22.0f + 826.0f) * 0.5f; g_hcy = (12.0f + 493.0f) * 0.5f;
 }
 
 /* ---- config.bin na USRDIR: guarda a zona segura entre execucoes (4 bytes: 'N','M', versao, nivel) ---- */
@@ -3107,7 +3218,7 @@ static void cfg_load(void)
     size_t n = fread(b, 1, sizeof b, f);
     fclose(f);
     if (n < 4 || b[0] != 'N' || b[1] != 'M') return;
-    if (b[2] >= 3 && b[3] <= SAFE_MAX) g_safe = b[3];            /* v1/v2 guardavam um indice antigo: ignora */
+    if (b[2] >= 4 && b[3] <= SAFE_MAX) g_safe = b[3];            /* v1..v3 guardavam outra unidade (margem em %): ignora */
     if (b[2] >= 2 && n >= 12) {                          /* recordes (v2 e v3) */
         unsigned w = get32(b + 4), p = get32(b + 8);
         g_best = w > 9999u ? 0 : (int)w;
@@ -3118,7 +3229,7 @@ static void cfg_save(void)
 {
     FILE *f = fopen(g_cfgpath, "wb");
     if (!f) return;
-    unsigned char b[12] = { 'N', 'M', 3, (unsigned char)g_safe };
+    unsigned char b[12] = { 'N', 'M', 4, (unsigned char)g_safe };
     put32(b + 4, (unsigned)(g_best > 0 ? g_best : 0)); put32(b + 8, (unsigned)(g_bestPts > 0 ? g_bestPts : 0));
     fwrite(b, 1, sizeof b, f);
     fclose(f);
@@ -14275,7 +14386,7 @@ static void safe_input(const Input *in, float dt)
     else if (in->sr) { d = 1; rep = 0.40f; }
     else if (in->hl || in->hr) { rep -= dt; if (rep <= 0.0f) { d = in->hl ? -1 : 1; rep = 0.05f; } }   /* segurando repete */
     if (d) {
-        int n = g_safe + d;
+        int n = g_safe - d;                         /* ESQ = HUD menor (mais negativo), DIR = HUD maior */
         if (n < 0) n = 0;
         if (n > SAFE_MAX) n = SAFE_MAX;
         if (n != g_safe) { g_safe = n; safe_recalc(); dirty = true; }
@@ -14298,7 +14409,7 @@ static void hud_safe_overlay(float y)
         g_hfull = pf;
     }
     char b[64];
-    snprintf(b, sizeof b, "< ZONA SEGURA DO HUD: %d%% >", g_safe);
+    snprintf(b, sizeof b, "< TAMANHO DO HUD: %s%d%% >", g_safe ? "-" : "", g_safe);
     text_c(SCR_W * 0.5f, y, 11, 15, 0xd8c88aff, b);
     if (g_safe_show > 0.0f)
         text_c(SCR_W * 0.5f, y + 20, 10, 13, 0xb4b4b4ffu, "ESQ/DIR AJUSTA (SEGURE PARA IR RAPIDO) - A MOLDURA TEM QUE FICAR VISIVEL NA TV");

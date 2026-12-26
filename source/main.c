@@ -368,6 +368,9 @@ static float g_flash;                      /* clarao do tiro (s restantes) */
 static bool g_torch = true;                /* lanterna ligada? (L1) */
 static float g_tt;                         /* tempo de jogo */
 static int g_vtx;                          /* vertices 3D emitidos no quadro */
+static int g_vtx_world;                    /* vertices do mundo+zumbis+efeitos no ultimo quadro (antes da arma zerar g_vtx) */
+#define NM_SHOW_FPS 0                      /* 1 = mostra FPS e vertices no topo da tela (so para medir desempenho) */
+static float g_dt;                         /* dt estimado (definido mais abaixo) */
 
 static const V3 MOON_DIR = { -0.549f, 0.768f, 0.329f };
 static const V3 MOON_COL = { 0.34f, 0.42f, 0.66f };
@@ -378,7 +381,7 @@ static const V3 HEMI_GND = { 0.06f, 0.055f, 0.05f };
 static const V3 FOG_COL = { 0.16f, 0.17f, 0.185f };
 #define FOG_CLEAR 0xff292b2fu
 #define FOG_DENS  0.040f
-static float fog_dens(void) { return FOG_DENS * (1.0f + 0.10f * sinf(g_tt * 0.35f)); }   /* a nevoa "respira" devagar */
+static float fog_dens(void) { static float lt = -1.0e9f, v = 0.0f; if (g_tt != lt) { lt = g_tt; v = FOG_DENS * (1.0f + 0.10f * sinf(g_tt * 0.35f)); } return v; }   /* em cache: g_tt so muda 1x por quadro */   /* a nevoa "respira" devagar */
 #define PL_GAIN   2.6f
 #define SPOT_COS_OUT 0.886f                /* cos(27.5 graus) */
 #define SPOT_COS_IN  0.972f
@@ -417,8 +420,8 @@ static V3 shade_world(V3 p, V3 n, V3 base)
     V3 c = vmulv(base, L);
     {
         float dist = vlen(vsub(p, g_cam));
-        float q = fog_dens() * dist;
-        float f = 1.0f - expf(-q * q);
+        float q = fog_dens() * dist, q2 = q * q;
+        float f = q2 < 0.002f ? q2 : (q2 > 9.0f ? 1.0f : 1.0f - expf(-q2));   /* = 1-exp(-q2), sem o expf nos extremos */
         c = vlerp(c, FOG_COL, f);
     }
     return c;
@@ -605,10 +608,22 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
 
 /* cilindro/cone de eixo Y, centrado em c, altura h, raios rt (topo) e rb (base) */
 #define MAX_SIDES 16
+static float g_cyl_ct[MAX_SIDES + 1][MAX_SIDES + 1], g_cyl_st[MAX_SIDES + 1][MAX_SIDES + 1];   /* cos/sin(i*TAU/lados) */
+static float g_cyl_cn[MAX_SIDES + 1][MAX_SIDES],      g_cyl_sn[MAX_SIDES + 1][MAX_SIDES];        /* cos/sin((i+.5)*TAU/lados): normais */
+static bool  g_cyl_ok[MAX_SIDES + 1];
+static void cyl_tab(int sides)
+{
+    if (g_cyl_ok[sides]) return;
+    for (int i = 0; i <= sides; i++) { float a = (float)i * TAU_F / sides; g_cyl_ct[sides][i] = cosf(a); g_cyl_st[sides][i] = sinf(a); }
+    for (int i = 0; i < sides; i++) { float a = ((float)i + 0.5f) * TAU_F / sides; g_cyl_cn[sides][i] = cosf(a); g_cyl_sn[sides][i] = sinf(a); }
+    g_cyl_ok[sides] = true;
+}
 static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int sides, bool caps, int mode)
 {
     if (g_vtx > VTX_BUDGET) return;
     if (sides > MAX_SIDES) sides = MAX_SIDES;
+    if (sides < 3) sides = 3;
+    cyl_tab(sides);
     V3 wc = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
     float rr = sqrtf(maxf_(rt, rb) * maxf_(rt, rb) + h * h * 0.25f) * x->s;
     if (!cull_ok(x, wc, rr)) return;
@@ -616,8 +631,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
     float hh = h * 0.5f;
     unsigned col[MAX_SIDES]; bool vis[MAX_SIDES]; int nv = 0;
     for (int i = 0; i < sides; i++) {
-        float am = ((float)i + 0.5f) * TAU_F / sides;
-        V3 n = v3(cosf(am), 0, sinf(am));
+        V3 n = v3(g_cyl_cn[sides][i], 0, g_cyl_sn[sides][i]);
         V3 nw = r3_app(&x->r, n);
         float rm = (rt + rb) * 0.5f;
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3(c.x + n.x * rm, c.y, c.z + n.z * rm), x->s)));
@@ -644,8 +658,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         t3_begin(TINY3D_QUADS);
         for (int i = 0; i < sides; i++) {
             if (!vis[i]) continue;
-            float a0 = (float)i * TAU_F / sides, a1 = (float)(i + 1) * TAU_F / sides;
-            float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+            float c0 = g_cyl_ct[sides][i], s0 = g_cyl_st[sides][i], c1 = g_cyl_ct[sides][i + 1], s1 = g_cyl_st[sides][i + 1];
             vtx(c.x + c1 * rb, c.y - hh, c.z + s1 * rb, col[i]);
             vtx(c.x + c0 * rb, c.y - hh, c.z + s0 * rb, col[i]);
             vtx(c.x + c0 * rt, c.y + hh, c.z + s0 * rt, col[i]);
@@ -657,17 +670,17 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
     if (vtop || vbot) {
         t3_begin(TINY3D_TRIANGLES);
         for (int i = 0; i < sides; i++) {
-            float a0 = (float)i * TAU_F / sides, a1 = (float)(i + 1) * TAU_F / sides;
+            float c0 = g_cyl_ct[sides][i], s0 = g_cyl_st[sides][i], c1 = g_cyl_ct[sides][i + 1], s1 = g_cyl_st[sides][i + 1];
             if (vtop) {
                 vtx(c.x, c.y + hh, c.z, ctop);
-                vtx(c.x + cosf(a1) * rt, c.y + hh, c.z + sinf(a1) * rt, ctop);
-                vtx(c.x + cosf(a0) * rt, c.y + hh, c.z + sinf(a0) * rt, ctop);
+                vtx(c.x + c1 * rt, c.y + hh, c.z + s1 * rt, ctop);
+                vtx(c.x + c0 * rt, c.y + hh, c.z + s0 * rt, ctop);
                 g_vtx += 3;
             }
             if (vbot) {
                 vtx(c.x, c.y - hh, c.z, cbot);
-                vtx(c.x + cosf(a0) * rb, c.y - hh, c.z + sinf(a0) * rb, cbot);
-                vtx(c.x + cosf(a1) * rb, c.y - hh, c.z + sinf(a1) * rb, cbot);
+                vtx(c.x + c0 * rb, c.y - hh, c.z + s0 * rb, cbot);
+                vtx(c.x + c1 * rb, c.y - hh, c.z + s1 * rb, cbot);
                 g_vtx += 3;
             }
         }
@@ -1187,6 +1200,7 @@ typedef struct {
 } ZPose;
 typedef struct {
     bool used, dead, crawl, limp, armDrop, hitDone, headGone;
+    bool lodNear, lodBox, lodRibs;            /* LOD por quadro (zombies_lod): perto = cabeca/olhos/costelas detalhados; longe = mesmas malhas do corpo + cabeca simples; lodBox = so se faltar orcamento */
     bool sev[PT_COUNT];
     float ld[PT_COUNT];
     int st, id;
@@ -1719,6 +1733,8 @@ static const unsigned char ZM_EYE_C[56] = {
 static const ZMesh ZM_EYE = { ZM_EYE_V, ZM_EYE_T, ZM_EYE_C, 56, 0.0341f };
 
 static bool g_mesh_emis;      /* true: cor chapada sem luz (olhos brilhantes) */
+#define MZ_MAXV 1024
+static V3 g_mzl[MZ_MAXV], g_mzw[MZ_MAXV]; static unsigned g_mzst[MZ_MAXV], g_mzcur;   /* vertices ja transformados nesta malha */
 /* malha de triangulos com luz por triangulo (igual ao gl_box); mir = peca do lado esquerdo (espelhada em X) */
 static void gl_meshz(const Xf *x, const ZMesh *m, bool mir, const V3 *pal)
 {
@@ -1729,15 +1745,22 @@ static void gl_meshz(const Xf *x, const ZMesh *m, bool mir, const V3 *pal)
     t3_mv(x);
     t3_begin(TINY3D_TRIANGLES);
     int nv = 0;
+    g_mzcur++;
     for (int i = 0; i < m->nt; i++) {
         int ia = m->t[i * 3], ib = m->t[i * 3 + 1], ic = m->t[i * 3 + 2];
-        V3 a = v3(m->v[ia][0], m->v[ia][1], m->v[ia][2]);
-        V3 b = v3(m->v[ib][0], m->v[ib][1], m->v[ib][2]);
-        V3 c = v3(m->v[ic][0], m->v[ic][1], m->v[ic][2]);
-        if (mir) { a.x = -a.x; b.x = -b.x; c.x = -c.x; V3 t = b; b = c; c = t; }
-        V3 wa = vadd(x->p, r3_app(&x->r, vmul(a, x->s)));
-        V3 wb = vadd(x->p, r3_app(&x->r, vmul(b, x->s)));
-        V3 wc = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
+        if (mir) { int t = ib; ib = ic; ic = t; }                           /* espelhado: inverte o enrolamento */
+        int ids[3] = { ia, ib, ic };
+        for (int q = 0; q < 3; q++) {                                       /* cada vertice e transformado so 1 vez */
+            int ix = ids[q];
+            if (g_mzst[ix] != g_mzcur) {
+                g_mzst[ix] = g_mzcur;
+                V3 l = v3(m->v[ix][0], m->v[ix][1], m->v[ix][2]);
+                if (mir) l.x = -l.x;
+                g_mzl[ix] = l; g_mzw[ix] = vadd(x->p, r3_app(&x->r, vmul(l, x->s)));
+            }
+        }
+        V3 a = g_mzl[ia], b = g_mzl[ib], c = g_mzl[ic];
+        V3 wa = g_mzw[ia], wb = g_mzw[ib], wc = g_mzw[ic];
         V3 e1 = vsub(wb, wa), e2 = vsub(wc, wa);
         V3 nn = v3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x);
         float nl = vlen(nn);
@@ -2101,7 +2124,8 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     const V3 eye = hex3(0xffd23a);
     const V3 pal[5] = { skin, shirt, pants, hex3(0x8e1f1f), hex3(0xd6ccb0) };
     float dz0 = draw ? hypotf(z->pos.x - g_cam.x, z->pos.z - g_cam.z) : 1.0e9f;
-    bool lod = dz0 < 13.0f;                                  /* perto: malhas; longe: caixas */
+    bool lod = draw && z->lodNear;                           /* perto: cabeca, olhos e costelas detalhados */
+    bool box = draw && z->lodBox;                            /* emergencia (orcamento estourado): caixas */
     if (!draw) z->npb = 0;                 /* so a coleta (nao o desenho) refaz as caixas */
     Xf r = root;
     xf_translate(&r, z->pos); xf_roty(&r, z->yaw); xf_scale(&r, z->scale);
@@ -2115,16 +2139,25 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     /* modelos do usuario: torso, cabeca, bracos e pernas (rigidos); machucado/cortado usam as pecas "hurt" */
     bool hurtT = z->ld[PT_TORSO] > 40.0f;
     if (!draw) zpart(z, &tor, false, PT_TORSO, v3(0, 0.352f, 0), v3(0.383f, 0.352f, 0.31f), shirt);
-    else if (lod) {
+    else if (box) {
+        gl_box(&tor, v3(0, 0.352f, 0), v3(0.383f, 0.352f, 0.31f), shirt, 0);
+        if (hurtT) gl_box(&tor, v3(0.0f, 0.30f, 0.318f), v3(0.14f, 0.15f, 0.012f), pal[3], 0);
+    } else {                                                 /* mesmo modelo de perto e de longe: nada muda de tamanho */
         gl_meshz(&tor, hurtT ? &ZM_THURT : &ZM_T, false, pal);
-        if (hurtT && dz0 < 9.0f) gl_meshz(&tor, &ZM_RIBS, false, pal);
-    } else gl_box(&tor, v3(0, 0.352f, 0), v3(0.383f, 0.352f, 0.31f), shirt, 0);
+        if (hurtT && z->lodRibs) gl_meshz(&tor, &ZM_RIBS, false, pal);
+    }
 
     if (!z->headGone) {
         Xf hd = tor;
         xf_translate(&hd, v3(0, 0.88f, 0)); xf_rotx(&hd, q->h_rx); xf_roty(&hd, q->h_ry); xf_rotz(&hd, q->h_rz);
         if (draw) {
-            if (lod) gl_meshz(&hd, &ZM_H, false, pal); else gl_box(&hd, v3(0, 0, 0), v3(0.208f, 0.212f, 0.211f), skin, 0);
+            if (lod) gl_meshz(&hd, &ZM_H, false, pal);
+            else if (box) gl_box(&hd, v3(0, 0, 0), v3(0.208f, 0.212f, 0.211f), skin, 0);
+            else {   /* longe: cilindro arredondado de poucos poligonos (12 lados), mesmo tamanho da malha */
+                gl_cyl(&hd, v3(0, 0, 0), 0.2137f, 0.2137f, 0.30f, skin, 12, false, 0);
+                gl_cyl(&hd, v3(0, 0.18f, 0), 0.1377f, 0.2054f, 0.06f, skin, 12, true, 0);
+                gl_cyl(&hd, v3(0, -0.18f, 0), 0.2054f, 0.1377f, 0.06f, skin, 12, true, 0);
+            }
             /* olhos: quanto mais dentro da nevoa, maior e mais forte o brilho (facilita ver de longe) */
             float qf = fog_dens() * dz0, fb = 1.0f - expf(-qf * qf);
             V3 ec = vlerp(eye, v3(1.0f, 1.0f, 0.62f), fb * 0.6f);
@@ -2134,7 +2167,8 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
                 {   /* esfera do olho (emissiva): cresce um pouco na nevoa */
                     Xf ex = hd; xf_translate(&ex, v3(e * 0.0866f, 0.048f, 0.2116f)); xf_scale(&ex, 1.0f + 0.5f * fb);
                     const V3 ep[5] = { ec, ec, ec, ec, ec };
-                    g_mesh_emis = true; gl_meshz(&ex, &ZM_EYE, false, ep); g_mesh_emis = false;
+                    if (lod) { g_mesh_emis = true; gl_meshz(&ex, &ZM_EYE, false, ep); g_mesh_emis = false; }
+                    else gl_box(&ex, v3(0, 0, 0), v3(0.034f, 0.034f, 0.014f), ec, 1);
                 }
                 if (!z->dead && dz0 < 70.0f && g_neg < NEG_MAX - 1) {
                     float rb = run ? 1.25f : 1.0f;
@@ -2154,18 +2188,18 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
         xf_translate(&sh, v3(s * 0.5267f, 0.6317f, 0.144f)); xf_rotx(&sh, q->sh_rx[k]); xf_rotz(&sh, q->sh_rz[k]);
         if (!z->sev[PT_ARML + k]) {
             if (!draw) zpart(z, &sh, false, PT_ARML + k, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), skin);
-            else if (lod) gl_meshz(&sh, &ZM_ARM, k == 0, pal);
-            else gl_box(&sh, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), skin, 0);
+            else if (box) gl_box(&sh, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), skin, 0);
+            else gl_meshz(&sh, &ZM_ARM, k == 0, pal);
         } else if (draw) {                                   /* braco cortado: meio braco + osso aparecendo */
-            if (lod) { gl_meshz(&sh, &ZM_ARMHURT, k == 0, pal); gl_meshz(&sh, &ZM_BONE, k == 0, pal); }
-            else gl_box(&sh, v3(0, -0.188f, 0), v3(0.227f, 0.188f, 0.227f), skin, 0);
+            if (box) gl_box(&sh, v3(0, -0.188f, 0), v3(0.227f, 0.188f, 0.227f), skin, 0);
+            else { gl_meshz(&sh, &ZM_ARMHURT, k == 0, pal); gl_meshz(&sh, &ZM_BONE, k == 0, pal); }
         }
         Xf hp = hips;
         xf_translate(&hp, v3(s * 0.1555f, 0.0055f, 0.0824f)); xf_rotx(&hp, q->hp_rx[k]);
         if (!z->sev[PT_LEGL + k]) {
             if (!draw) zpart(z, &hp, false, PT_LEGL + k, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), pants);
-            else if (lod) gl_meshz(&hp, &ZM_LEG, k == 0, pal);
-            else gl_box(&hp, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), pants, 0);
+            else if (box) gl_box(&hp, v3(0, -0.352f, 0), v3(0.227f, 0.352f, 0.227f), pants, 0);
+            else gl_meshz(&hp, &ZM_LEG, k == 0, pal);
         } else if (draw) {                                   /* perna arrancada: toco na virilha */
             gl_box(&hp, v3(0, -0.09f, 0), v3(0.227f, 0.09f, 0.227f), pants, 0);
             gl_box(&hp, v3(0, -0.182f, 0), v3(0.2f, 0.012f, 0.2f), pal[3], 0);
@@ -2178,10 +2212,44 @@ static void zombies_collect(void)
     Xf root = xf_world(MatrixIdentity(), false);
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used && !g_z[i].dead) zombie_walk(&g_z[i], root, false);
 }
+/* LOD por orcamento: os zumbis mais proximos ganham malha enquanto houver vertices sobrando no quadro; os demais
+   viram caixas. Antes o corte era so por distancia (13 m): com muitos zumbis perto, o orcamento (VTX_BUDGET)
+   estourava no meio do desenho e bracos/pernas (ou zumbis inteiros) sumiam. Histerese 13/15 m evita piscar. */
+#define ZLOD_NEAR   13.0f
+#define ZLOD_FAR    15.0f
+#define ZLOD_COST_NEAR  850      /* vertices estimados: tudo detalhado (cabeca 170 tri, olhos em malha) */
+#define ZLOD_COST_RIBS  1600     /* costelas (malha de 984 triangulos) */
+#define ZLOD_COST_FAR   480      /* mesmas malhas do corpo + cabeca de cilindro de 12 lados */
+#define ZLOD_COST_BOX   160      /* emergencia: caixas */
+static void zombies_lod(void)
+{
+    int idx[MAX_Z], n = 0; float dd[MAX_Z];
+    for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) {
+        float d = hypotf(g_z[i].pos.x - g_cam.x, g_z[i].pos.z - g_cam.z);
+        int j = n++;
+        while (j > 0 && dd[j - 1] > d) { dd[j] = dd[j - 1]; idx[j] = idx[j - 1]; j--; }   /* insercao por distancia */
+        dd[j] = d; idx[j] = i;
+    }
+    int budget = VTX_BUDGET - g_vtx - 3500;                 /* reserva: brilho dos olhos, sombras, efeitos */
+    for (int k = 0; k < n; k++) {
+        Zombie *z = &g_z[idx[k]]; float d = dd[k];
+        int reserve = (n - k - 1) * ZLOD_COST_BOX;          /* os mais longe ainda precisam de, no minimo, uma caixa */
+        bool wantNear = d < (z->lodNear ? ZLOD_FAR : ZLOD_NEAR);    /* histerese: evita piscar na fronteira */
+        z->lodNear = z->lodBox = z->lodRibs = false;
+        if (wantNear && budget - ZLOD_COST_NEAR >= reserve) {
+            z->lodNear = true; budget -= ZLOD_COST_NEAR;
+            if (z->ld[PT_TORSO] > 40.0f && d < 9.0f && budget - ZLOD_COST_RIBS >= reserve) { z->lodRibs = true; budget -= ZLOD_COST_RIBS; }
+        } else if (budget - ZLOD_COST_FAR >= reserve) {
+            budget -= ZLOD_COST_FAR;
+            if (z->ld[PT_TORSO] > 40.0f && d < 9.0f && budget - ZLOD_COST_RIBS >= reserve) { z->lodRibs = true; budget -= ZLOD_COST_RIBS; }
+        } else { z->lodBox = true; budget -= ZLOD_COST_BOX; }
+    }
+}
 static void zombies_draw(MATRIX view)
 {
     Xf root = xf_world(view, true);
     g_neg = 0;
+    zombies_lod();
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_walk(&g_z[i], root, true);
     for (int i = 0; i < g_neg; i++) gl_disc(&g_eg[i].x, g_eg[i].c, g_eg[i].r, g_eg[i].col, g_eg[i].a0, 0.0f, 10);
     g_neg = 0;
@@ -3617,7 +3685,7 @@ static void draw_wall_m87(MATRIX view)
 
 static void draw_gun(void)
 {
-    g_vtx = 0;                                   /* a arma tem orcamento proprio (modelo detalhado) */
+    g_vtx_world = g_vtx; g_vtx = 0;              /* a arma tem orcamento proprio (modelo detalhado) */
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
@@ -14766,7 +14834,10 @@ static void hud_play(void)
 {
     hud_begin();
     float hurt = clampf((1.0f - P.hp / 100.0f) * 0.9f + g_hurtV * 0.5f, 0.0f, 1.0f);
-    edge_vignette(0x00000000u, 0.50f, 170);
+    /* vinheta preta das bordas removida (a vermelha de dano abaixo continua) */
+#if NM_SHOW_FPS
+    { char fb[48]; snprintf(fb, sizeof fb, "%d FPS   V %d / %d", (int)(1.0f / g_dt + 0.5f), g_vtx_world, VTX_BUDGET); text_c(SCR_W * 0.5f, 6, 8, 14, 0x9fe08fffu, fb); }
+#endif
     if (hurt > 0.01f) edge_vignette(0x96000000u, hurt * 0.95f, 230);
     /* mira */
     g_hfull = true;
@@ -14969,7 +15040,7 @@ static void hud_dead(void)
 /* ------------------------------------------------------------------------ */
 /*  13. QUADRO, TEMPO E MAIN                                                */
 /* ------------------------------------------------------------------------ */
-static float g_dt = 1.0f / 60.0f;
+static float g_dt = 1.0f / 60.0f;   /* declarado la em cima */
 static void timing_tick(void)               /* estima o fps por time() (so C padrao) */
 {
     static time_t last = 0; static int frames = 0;

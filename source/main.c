@@ -853,6 +853,7 @@ static void tree(float x, float z)
 #define MB_X   (-8.0f)          /* caixa misteriosa: posicao no mapa, virada para o centro (frente = -Z) */
 #define MB_Z   16.0f
 #define MB_YAW PI_F
+#define MB_SC  1.5f             /* escala da caixa misteriosa (+50%) */
 static int g_mb_light = -1; static float g_mb_k;           /* luz amarela da caixa misteriosa */
 static void world_init(void)
 {
@@ -907,9 +908,9 @@ static void world_init(void)
         tree(cosf(a) * r, sinf(a) * r);
     }
     /* caixa misteriosa: colisao e luz amarela (o modelo e desenhado a parte) */
-    add_col(MB_X, MB_Z, 0.62f, 0.30f);
-    add_solid(v3(MB_X - 0.6f, 0.0f, MB_Z - 0.29f), v3(MB_X + 0.6f, 0.52f, MB_Z + 0.29f));
-    g_mb_light = g_npl; add_light(MB_X, 1.3f, MB_Z, v3(1.0f, 0.78f, 0.22f), 1.0f, 9.0f);
+    add_col(MB_X, MB_Z, 0.62f * MB_SC, 0.30f * MB_SC);
+    add_solid(v3(MB_X - 0.6f * MB_SC, 0.0f, MB_Z - 0.29f * MB_SC), v3(MB_X + 0.6f * MB_SC, 0.52f * MB_SC, MB_Z + 0.29f * MB_SC));
+    g_mb_light = g_npl; add_light(MB_X, 1.8f, MB_Z, v3(1.0f, 0.78f, 0.22f), 1.0f, 11.0f);
     /* luz do clarao do tiro (sempre a ultima) */
     g_light_flash = g_npl;
     add_light(0, 0, 0, v3(1.0f, 0.63f, 0.25f), 1.8f, 9.0f);
@@ -1824,7 +1825,7 @@ static void gib_update(float dt)
         g->life -= dt;
         if (g->life <= 0.0f) { g->used = false; continue; }
         if (g->rest) continue;
-        float hy = (g->kind == GIB_HEAD ? 0.21f : (g->kind == GIB_ARM ? 0.16f : 0.30f)) * 0.8f;   /* altura do centro ao repouso */
+        float hy = (g->kind == GIB_HEAD ? 0.21f : (g->kind == GIB_ARM ? 0.16f : 0.30f)) * 0.85f;   /* altura do centro ao repouso */
         g->v.y -= 12.0f * dt;
         g->p = vadd(g->p, vmul(g->v, dt));
         g->rot = vadd(g->rot, vmul(g->rv, dt));
@@ -1849,7 +1850,7 @@ static void gib_draw(MATRIX view)
         if (!g->used) continue;
         Xf x = xf_world(view, true);
         xf_translate(&x, g->p);
-        xf_rotx(&x, g->rot.x); xf_roty(&x, g->rot.y); xf_rotz(&x, g->rot.z); xf_scale(&x, 0.8f);
+        xf_rotx(&x, g->rot.x); xf_roty(&x, g->rot.y); xf_rotz(&x, g->rot.z); xf_scale(&x, 0.85f);
         V3 flesh = hex3(0x8e1f1f), bone = hex3(0xd6ccb0);
         if (g->kind == GIB_HEAD) {
             V3 pal[5] = { g->col, g->col, g->col, flesh, bone };
@@ -1948,7 +1949,7 @@ static void zombie_spawn(void)
     z->skin = hex3(0x4D634D);                      /* verde: cabeca e bracos */
     z->shirt = hex3(0x382E22);                     /* marrom: torso */
     z->pants = hex3(0x382E22);                     /* marrom: pernas */
-    z->scale = 0.78f + frand() * 0.04f;            /* altura 1.40-1.47 m: poucos cm abaixo dos olhos do jogador (1.50 m) */
+    z->scale = 0.83f + frand() * 0.04f;            /* altura 1.49-1.56 m (olhos do jogador: 1.50 m) */
     float bd2 = -1; V3 best = v3(0, 0, 0);
     for (int i = 0; i < 6; i++) {
         float a = frand() * TAU_F;
@@ -2622,12 +2623,12 @@ static const ZMesh ZB_LID = { ZB_LID_V, ZB_LID_T, ZB_LID_C, 12, 0.7131f };
 enum { MB_IDLE, MB_OPEN, MB_ROLL, MB_READY, MB_CLOSE };
 static int mb_st, mb_show, mb_final; static bool mb_wv;
 static float mb_t, mb_lid, mb_h, mb_cyc, mb_glow;
-static void mystery_reset(void) { mb_st = MB_IDLE; mb_wv = false; mb_t = mb_lid = mb_cyc = mb_glow = 0.0f; mb_h = 0.30f; g_mb_k = 0.0f; }
+static void mystery_reset(void) { mb_st = MB_IDLE; mb_wv = false; mb_t = mb_lid = mb_cyc = mb_glow = 0.0f; mb_h = 0.45f; g_mb_k = 0.0f; }
 static bool mb_aim(void)
 {
-    V3 d = vsub(v3(MB_X, 0.45f, MB_Z), g_cam);
+    V3 d = vsub(v3(MB_X, 0.65f, MB_Z), g_cam);
     float L = vlen(d);
-    if (L > 3.6f || L < 0.2f) return false;
+    if (L > 4.4f || L < 0.2f) return false;
     return vdot(vmul(d, 1.0f / L), g_fwd) > 0.88f;
 }
 static const char *mystery_prompt(void)
@@ -2644,7 +2645,7 @@ static bool mystery_use(void)          /* quadrado olhando para a caixa */
     if (mb_st == MB_IDLE) {
         if (P.pts >= MB_PRICE) {
             P.pts -= MB_PRICE;
-            mb_st = MB_OPEN; mb_t = 0.0f; mb_h = 0.30f; mb_glow = 1.0f;
+            mb_st = MB_OPEN; mb_t = 0.0f; mb_h = 0.45f; mb_glow = 1.0f;
             mb_final = (int)(frand() * 3.0f) % 3; mb_show = (mb_final + 1) % 3;
             set_msg("CAIXA MISTERIOSA", 1.4f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
         } else { set_msg("PONTOS INSUFICIENTES", 1.2f); SFX(SND_CLICK, 1.0f); }
@@ -2674,7 +2675,7 @@ static void mystery_update(float dt)
     case MB_ROLL: {
         mb_t += dt;
         const float RISE = 2.4f, TOT = 5.2f;                                     /* sobe 2,4 s e continua trocando ate 5,2 s */
-        mb_h = lerpf(0.30f, 1.05f, smooth01(clampf(mb_t / RISE, 0.0f, 1.0f)));
+        mb_h = lerpf(0.45f, 1.35f, smooth01(clampf(mb_t / RISE, 0.0f, 1.0f)));
         mb_cyc -= dt;
         if (mb_cyc <= 0.0f) {
             int n; do n = (int)(frand() * 3.0f) % 3; while (n == mb_show);
@@ -2684,11 +2685,11 @@ static void mystery_update(float dt)
         if (mb_t >= TOT) { mb_show = mb_final; mb_st = MB_READY; mb_t = 0.0f; SFX(SND_BUY, 0.6f); }
         break; }
     case MB_READY:
-        mb_t += dt; mb_h = 1.05f + 0.02f * sinf(g_tt * 2.2f);
+        mb_t += dt; mb_h = 1.35f + 0.025f * sinf(g_tt * 2.2f);
         if (mb_t > 9.0f) mb_st = MB_CLOSE;                                       /* demorou: desce e fecha */
         break;
     case MB_CLOSE:
-        if (mb_wv) { mb_h -= dt * 0.85f; if (mb_h <= 0.28f) mb_wv = false; }
+        if (mb_wv) { mb_h -= dt * 0.85f; if (mb_h <= 0.43f) mb_wv = false; }
         else if (mb_lid <= 0.01f) mb_st = MB_IDLE;
         break;
     default: break;
@@ -2697,7 +2698,7 @@ static void mystery_update(float dt)
     if (mb_glow > gt) mb_glow = maxf_(gt, mb_glow - dt * 0.7f); else if (mb_glow < gt) mb_glow = minf_(gt, mb_glow + dt * 1.5f);
     g_mb_k = mb_glow * (1.9f + 0.25f * sinf(g_tt * 9.0f));
     if (mb_glow > 0.05f && frand() < dt * 28.0f * mb_glow)
-        fx_goldspark(v3(MB_X + (frand() - 0.5f) * 0.9f, 0.45f, MB_Z + (frand() - 0.5f) * 0.4f));
+        fx_goldspark(v3(MB_X + (frand() - 0.5f) * 1.35f, 0.68f, MB_Z + (frand() - 0.5f) * 0.6f));
 }
 static bool aiming_wall_m87(void);
 static bool buy_m87(void)       /* quadrado olhando pra arma na parede (nao depende dos dados do modelo) */
@@ -5035,7 +5036,7 @@ static void mystery_draw(MATRIX view)
     static const unsigned pc[6] = { 0x6b4423, 0x8f3f2e, 0x2b2d31, 0xc9a24a, 0x3b2615, 0x7a3426 };
     V3 pal[6]; for (int i = 0; i < 6; i++) pal[i] = hex3(pc[i]);
     Xf b = xf_world(view, true);
-    xf_translate(&b, v3(MB_X, 0.0f, MB_Z)); xf_roty(&b, MB_YAW);
+    xf_translate(&b, v3(MB_X, 0.0f, MB_Z)); xf_roty(&b, MB_YAW); xf_scale(&b, MB_SC);
     gl_meshz(&b, &ZB_BODY, false, pal);
     {   /* interior: escuro fechada; ouro brilhante aberta/comprada */
         V3 ic = vlerp(hex3(0x140d07), hex3(0xffc94a), clampf(mb_lid * 0.85f + mb_glow * 0.5f, 0.0f, 1.0f));
@@ -5052,16 +5053,17 @@ static void mystery_draw(MATRIX view)
         float yaw = atan2f(g_cam.x - MB_X, g_cam.z - MB_Z);
         Xf hh = xf_world(view, true);
         xf_translate(&hh, v3(MB_X, mb_h, MB_Z)); xf_roty(&hh, yaw);
-        gl_disc(&hh, v3(0, 0, -0.18f), 0.70f, v3(1.0f, 0.80f, 0.25f), 0.55f, 0.0f, 20);
+        gl_disc(&hh, v3(0, 0, -0.18f), 0.85f, v3(1.0f, 0.80f, 0.25f), 0.55f, 0.0f, 20);
         Xf w = xf_world(view, true);
         xf_translate(&w, v3(MB_X, mb_h, MB_Z)); xf_roty(&w, MB_YAW + PI_F * 0.5f + 0.25f * sinf(g_tt * 1.3f));
+        xf_scale(&w, 1.1f);
         xf_translate(&w, v3(0, 0, 0.27f));                 /* centra a arma (o modelo fica entre z -0.72 e +0.18) */
         show_weapon(&w, mb_show);
     }
     if (mb_glow > 0.02f) {                                 /* feixe de luz amarelo */
         Xf bm = xf_world(view, true);
-        xf_translate(&bm, v3(MB_X, 0.42f, MB_Z)); xf_roty(&bm, atan2f(g_cam.x - MB_X, g_cam.z - MB_Z));
-        gl_beam(&bm, 3.4f, 0.42f, 0.16f, v3(1.0f, 0.82f, 0.28f), 0.42f * clampf(mb_glow * 1.4f, 0.0f, 1.0f));
+        xf_translate(&bm, v3(MB_X, 0.64f, MB_Z)); xf_roty(&bm, atan2f(g_cam.x - MB_X, g_cam.z - MB_Z));
+        gl_beam(&bm, 4.2f, 0.6f, 0.22f, v3(1.0f, 0.82f, 0.28f), 0.42f * clampf(mb_glow * 1.4f, 0.0f, 1.0f));
     }
 }
 

@@ -460,6 +460,7 @@ static const signed char FV[6][4][3] = {
 #define WSIDE_K 2.5f         /* guard band: |x|,|y| <= K*profundidade/zoom (limita as coordenadas de tela) */
 typedef struct { float x, y, z; unsigned c; float cx, cy, cz; } T3V;
 static bool g_nearcull;
+static bool g_gun_show_backfaces;
 static bool g_wclip;          /* objeto de MUNDO perto da camera / grande: recortar no t3_end() */
 static float g_t3zoom = 1.0f; /* zoom da view atual (render_frame atualiza) */
 static const Xf *g_cx;
@@ -2884,7 +2885,7 @@ static void gun_pose(float dt)
             gp_lhk = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.75f) / 0.15f));
         }
         gp_x = (0.115f - 0.045f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
-        gp_y = -0.125f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
+        gp_y = -0.10f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
         gp_z = -0.34f - a * 0.02f + 0.03f * dd + ku * 0.045f;
         gp_rx = ku * 0.20f + 0.45f * dd + brth * 0.004f; gp_ry = -0.10f * dd; gp_rz = 0.20f * dd;
     } else if (W == 2) {
@@ -3463,11 +3464,13 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
            Nesse caso desenha o triangulo (custa so alguns triangulos extras). */
         V3 na = vadd(vadd(r3_app(&x->r, v3(f[5], f[6], f[7])), r3_app(&x->r, v3(f[13], f[14], f[15]))),
                      r3_app(&x->r, v3(f[21], f[22], f[23])));
-        if (vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
+        bool backface = vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f;
+        if (backface && !(x->vs && g_gun_show_backfaces)) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
             V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
+            if (backface && x->vs && g_gun_show_backfaces) nw = vmul(nw, -1.0f);
             in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
             in[k].c = pack_rgba(x->vs ? shade_view(nw, v3(1.0f, 1.0f, 1.0f)) : shade_world(pw[k], nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
             d[k] = x->vs ? -pw[k].z : vdot(vsub(pw[k], g_cam), g_fwd);
@@ -4958,6 +4961,7 @@ static void draw_m1911(const Xf *g)
 static void draw_gun(void)
 {
     g_vtx_world = g_vtx; g_vtx = 0;              /* a arma tem orcamento proprio (modelo detalhado) */
+    g_gun_show_backfaces = rl >= 0 || sS != 0 || mS != 0;
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
@@ -4988,6 +4992,7 @@ static void draw_gun(void)
         gl_box(&g, v3(0, 0.010f, 0.200f), v3(0.025f, 0.027f, 0.060f), slv, 0);
     }
     g_nearcull = false; g_t3buf = false;
+    g_gun_show_backfaces = false;
 }
 
 /* ---- caixa misteriosa: armas flutuando (sem maos) e desenho da caixa ---- */

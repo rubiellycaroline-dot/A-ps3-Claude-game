@@ -49,7 +49,6 @@
 #define SCR_H              512.0f
 #define VTX_BUDGET         22000  /* limite de vertices 3D por quadro (buffer de 1 MB) */
 #define FAR_DIST           62.0f  /* distancia maxima de desenho (a neblina ja apagou) */
-#define MAX_PROPS          420
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
@@ -247,7 +246,6 @@ static bool snd_parse(const unsigned char *buf, long sz)
     g_sndmem = (short *)(void *)buf;   /* PPC e big-endian: PCM ja nativo */
     return true;
 }
-static void update_cull_basis(void);
 
 /* Sons embutidos no codigo (source/sounds_data.h). Se o arquivo nao existir, tenta sounds.bin na USRDIR. */
 #if defined(__has_include)
@@ -366,23 +364,6 @@ static void audio_start(const char *argv0)
 
 static V3 g_cam = { 0, 1.5f, 6 };          /* posicao da camera no mundo */
 static V3 g_fwd = { 0, 0, -1 };            /* direcao da camera */
-static V3 g_view_right = { 1, 0, 0 }, g_view_up = { 0, 1, 0 };
-static float g_cyaw, g_cpitch, g_croll, g_zoom = 1.0f;
-static float g_cull_tan_h = 1.0f, g_cull_tan_v = 0.5625f;
-static float g_cull_pad_h = 1.41421356f, g_cull_pad_v = 1.14734748f;
-static void update_cull_basis(void)
-{
-    float cy = cosf(g_cyaw), sy = sinf(g_cyaw);
-    float cr = cosf(g_croll), sr = sinf(g_croll);
-    V3 right = v3(cy, 0.0f, -sy);
-    V3 up = vnorm(vcross(right, g_fwd));
-    g_view_right = vadd(vmul(right, cr), vmul(up, sr));
-    g_view_up = vsub(vmul(up, cr), vmul(right, sr));
-    g_cull_tan_h = 1.0f / g_zoom;
-    g_cull_tan_v = g_cull_tan_h * (9.0f / 16.0f);
-    g_cull_pad_h = sqrtf(1.0f + g_cull_tan_h * g_cull_tan_h);
-    g_cull_pad_v = sqrtf(1.0f + g_cull_tan_v * g_cull_tan_v);
-}
 static float g_flash;                      /* clarao do tiro (s restantes) */
 static bool g_torch = true;                /* lanterna ligada? (L1) */
 static float g_tt;                         /* tempo de jogo */
@@ -479,46 +460,20 @@ static const signed char FV[6][4][3] = {
 #define WSIDE_K 2.5f         /* guard band: |x|,|y| <= K*profundidade/zoom (limita as coordenadas de tela) */
 typedef struct { float x, y, z; unsigned c; float cx, cy, cz; } T3V;
 static bool g_nearcull;
-static bool g_gun_show_backfaces;
 static bool g_wclip;          /* objeto de MUNDO perto da camera / grande: recortar no t3_end() */
 static float g_t3zoom = 1.0f; /* zoom da view atual (render_frame atualiza) */
 static const Xf *g_cx;
 static bool g_t3buf;
 static int g_t3type, g_t3n;
 static T3V g_t3v[8192];
-typedef struct { float x, y, z; unsigned c; } PropBatchV;
-static PropBatchV g_prop_quads[MAX_PROPS * 64], g_prop_tris[MAX_PROPS * 96];
-static int g_prop_quad_n, g_prop_tri_n;
-static bool g_prop_batch;
-static MATRIX g_mv_cache;
-static bool g_mv_cache_valid;
-static void t3_set_matrix(const MATRIX *m)
-{
-    tiny3d_SetMatrixModelView((MATRIX *)m);
-    g_mv_cache = *m;
-    g_mv_cache_valid = true;
-}
-static void t3_mv(const Xf *x)
-{
-    g_cx = x;
-    if (g_prop_batch) return;
-    if (!g_mv_cache_valid || memcmp(&g_mv_cache, &x->m, sizeof x->m) != 0) t3_set_matrix(&x->m);
-}
+static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
 static void t3_begin(type_polygon t)
 {
-    if (g_prop_batch) { g_t3type = (int)t; return; }
     g_t3buf = (g_wclip || (g_nearcull && g_cx && g_cx->vs)) && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
     if (g_t3buf) { g_t3type = (int)t; g_t3n = 0; } else tiny3d_SetPolygon(t);
 }
 static inline void vtx(float x, float y, float z, unsigned rgba)
 {
-    if (g_prop_batch) {
-        V3 w = vadd(g_cx->p, r3_app(&g_cx->r, vmul(v3(x, y, z), g_cx->s)));
-        PropBatchV v = { w.x, w.y, w.z, rgba };
-        if (g_t3type == (int)TINY3D_QUADS) g_prop_quads[g_prop_quad_n++] = v;
-        else g_prop_tris[g_prop_tri_n++] = v;
-        return;
-    }
     if (g_t3buf) { if (g_t3n < 8192) { T3V *v = &g_t3v[g_t3n++]; v->x = x; v->y = y; v->z = z; v->c = rgba; } return; }
     tiny3d_VertexPos(x, y, z);
     tiny3d_VertexColor(rgba);
@@ -571,7 +526,6 @@ static int t3_clip(const T3V *src, int n, T3V *dst, int np, float nd)
 }
 static int t3_end(void)
 {
-    if (g_prop_batch) return 0;
     if (!g_t3buf) return tiny3d_End();
     g_t3buf = false;
     const bool vs = g_cx->vs;
@@ -613,12 +567,9 @@ static bool cull_ok(const Xf *x, V3 wc, float rad)
 {
     if (x->vs) return !g_nearcull || (-wc.z + rad) >= NEAR_D;   /* so descarta se estiver totalmente atras */
     V3 d = vsub(wc, g_cam);
-    float depth = vdot(d, g_fwd);
     float lim = FAR_DIST + rad;
     if (vdot(d, d) > lim * lim) return false;
-    if (depth < -rad) return false;
-    if (fabsf(vdot(d, g_view_right)) > depth * g_cull_tan_h + rad * g_cull_pad_h) return false;
-    if (fabsf(vdot(d, g_view_up)) > depth * g_cull_tan_v + rad * g_cull_pad_v) return false;
+    if (vdot(d, g_fwd) < -rad) return false;
     return true;
 }
 
@@ -806,10 +757,11 @@ static void rumble_stop(void) { memset(&g_rum, 0, sizeof g_rum); rumble_apply();
 /*  6. MUNDO: patio murado, abrigo, carro, barris, postes, arvores          */
 /* ------------------------------------------------------------------------ */
 enum { PR_BOX, PR_CYL, PR_GLOW };
-typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool top; R3 rot; MATRIX local; float rad; } Prop;
+typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool top; } Prop;
 typedef struct { V3 mn, mx; } Aabb;
 typedef struct { float x, z, hx, hz; } Col;
 
+#define MAX_PROPS  420
 #define MAX_COLS   64
 static Prop g_props[MAX_PROPS];   static int g_nprops;
 static Aabb g_solids[MAX_PROPS];  static int g_nsolids;
@@ -898,6 +850,10 @@ static void tree(float x, float z)
     }
 }
 
+#define MB_X   (-8.0f)          /* caixa misteriosa: posicao no mapa, virada para o centro (frente = -Z) */
+#define MB_Z   16.0f
+#define MB_YAW PI_F
+static int g_mb_light = -1; static float g_mb_k;           /* luz amarela da caixa misteriosa */
 static void world_init(void)
 {
     g_rng = 12345u;
@@ -950,6 +906,10 @@ static void world_init(void)
         float a = (float)i / 14 * TAU_F + frand() * 0.3f, r = 36.0f + frand() * 8.0f;
         tree(cosf(a) * r, sinf(a) * r);
     }
+    /* caixa misteriosa: colisao e luz amarela (o modelo e desenhado a parte) */
+    add_col(MB_X, MB_Z, 0.62f, 0.30f);
+    add_solid(v3(MB_X - 0.6f, 0.0f, MB_Z - 0.29f), v3(MB_X + 0.6f, 0.52f, MB_Z + 0.29f));
+    g_mb_light = g_npl; add_light(MB_X, 1.3f, MB_Z, v3(1.0f, 0.78f, 0.22f), 1.0f, 9.0f);
     /* luz do clarao do tiro (sempre a ultima) */
     g_light_flash = g_npl;
     add_light(0, 0, 0, v3(1.0f, 0.63f, 0.25f), 1.8f, 9.0f);
@@ -966,18 +926,6 @@ static void world_init(void)
         V3 p0 = vadd(c, vmul(t1, sz)), p1 = vadd(vadd(c, vmul(t1, -sz * 0.5f)), vmul(t2, sz * 0.87f)), p2 = vadd(vadd(c, vmul(t1, -sz * 0.5f)), vmul(t2, -sz * 0.87f));
         if (vdot(vcross(vsub(p1, p0), vsub(p2, p0)), d) > 0) { V3 t = p1; p1 = p2; p2 = t; }   /* face voltada p/ a origem */
         g_stars[i][0] = p0; g_stars[i][1] = p1; g_stars[i][2] = p2;
-    }
-    for (int i = 0; i < g_nprops; i++) {
-        Prop *p = &g_props[i];
-        Xf x = xf_world(MatrixIdentity(), true);
-        xf_translate(&x, p->pos);
-        if (p->rx != 0.0f) xf_rotx(&x, p->rx);
-        if (p->rz != 0.0f) xf_rotz(&x, p->rz);
-        p->rot = x.r;
-        p->local = x.m;
-        p->rad = p->type == PR_CYL
-            ? sqrtf(maxf_(p->dim.x, p->dim.y) * maxf_(p->dim.x, p->dim.y) + p->dim.z * p->dim.z * 0.25f)
-            : vlen(p->dim);
     }
 }
 
@@ -998,6 +946,7 @@ static void push_out(float *px, float *pz, float r)
 static void world_lights_update(void)
 {
     for (int i = 0; i < g_npl; i++) {
+        if (i == g_mb_light) { g_pl[i].k = g_mb_k; continue; }
         if (i == g_light_flash) {
             g_pl[i].pos = vadd(g_cam, vmul(g_fwd, 0.8f));
             g_pl[i].k = g_flash > 0 ? 1.0f : 0.0f;
@@ -1012,37 +961,12 @@ static void world_lights_update(void)
 
 static void draw_prop(const Prop *p, MATRIX view)
 {
-    Xf x = { .m = mx_then(p->local, view), .r = p->rot, .p = p->pos, .s = 1.0f, .lib = true, .vs = false };
+    Xf x = xf_world(view, true);
+    xf_translate(&x, p->pos);
+    if (p->rx != 0.0f) xf_rotx(&x, p->rx);
+    if (p->rz != 0.0f) xf_rotz(&x, p->rz);
     if (p->type == PR_CYL) gl_cyl(&x, v3(0, 0, 0), p->dim.x, p->dim.y, p->dim.z, p->col, p->sides, p->top, 0);
     else gl_box(&x, v3(0, 0, 0), p->dim, p->col, p->type == PR_GLOW ? 1 : 0);
-}
-static bool prop_batchable(const Prop *p)
-{
-    V3 d = vsub(p->pos, g_cam);
-    return p->rad <= 1.5f && vdot(d, g_fwd) - p->rad >= 1.0f;
-}
-static void prop_batch_flush(MATRIX view)
-{
-    g_prop_batch = false;
-    if (g_prop_quad_n > 0) {
-        t3_set_matrix(&view);
-        tiny3d_SetPolygon(TINY3D_QUADS);
-        for (int i = 0; i < g_prop_quad_n; i++) {
-            tiny3d_VertexPos(g_prop_quads[i].x, g_prop_quads[i].y, g_prop_quads[i].z);
-            tiny3d_VertexColor(g_prop_quads[i].c);
-        }
-        tiny3d_End();
-    }
-    if (g_prop_tri_n > 0) {
-        t3_set_matrix(&view);
-        tiny3d_SetPolygon(TINY3D_TRIANGLES);
-        for (int i = 0; i < g_prop_tri_n; i++) {
-            tiny3d_VertexPos(g_prop_tris[i].x, g_prop_tris[i].y, g_prop_tris[i].z);
-            tiny3d_VertexColor(g_prop_tris[i].c);
-        }
-        tiny3d_End();
-    }
-    g_prop_quad_n = g_prop_tri_n = 0;
 }
 
 /* Tiny3D nao faz clipping no plano near: vertice atras da camera (w<0) estica o poligono
@@ -1091,7 +1015,7 @@ static void draw_ground(MATRIX view)
             gc[i][j] = pack_rgba(shade_world(v3(x, 0, z), v3(0, 1, 0), vmul(base, var)), 1.0f);
         }
     MATRIX m = view;
-    t3_set_matrix(&m);
+    tiny3d_SetMatrixModelView(&m);
     g_bo = 0;
     for (int i = 0; i < GT; i++)
         for (int j = 0; j < GT; j++) {
@@ -1116,7 +1040,7 @@ static void draw_ground(MATRIX view)
 static void draw_sky(float yaw, float pitch, float roll, float zoom)
 {
     MATRIX m = build_view(v3(0, 0, 0), yaw, pitch, roll, zoom);     /* so rotacao: o ceu acompanha a camera */
-    t3_set_matrix(&m);
+    tiny3d_SetMatrixModelView(&m);
     unsigned sc = pack_rgba(vlerp(FOG_COL, v3(0.80f, 0.85f, 1.0f), 0.40f), 1.0f);   /* estrelas esmaecidas pela nevoa */
     g_bo = 0;
     for (int i = 0; i < g_nstars; i++)
@@ -1172,19 +1096,7 @@ static void barrel_flame(int bi, MATRIX view)
 static void draw_world(MATRIX view)
 {
     draw_ground(view);
-    g_prop_quad_n = g_prop_tri_n = 0;
-    g_wclip = false;
-    g_prop_batch = true;
-    for (int i = 0; i < g_nprops; i++) {
-        Prop *p = &g_props[i];
-        if (!cull_ok(&(Xf){ .vs = false }, p->pos, p->rad)) continue;
-        if (!prop_batchable(p)) {
-            prop_batch_flush(view);
-            draw_prop(p, view);
-            g_prop_batch = true;
-        } else draw_prop(p, view);
-    }
-    prop_batch_flush(view);
+    for (int i = 0; i < g_nprops; i++) draw_prop(&g_props[i], view);
     for (int i = 0; i < g_nbarrel; i++) barrel_flame(i, view);
 }
 
@@ -1242,6 +1154,15 @@ static void fx_spark(V3 p)
     f->p = p; f->v = v3((frand() - 0.5f) * 1.6f, 1.6f + frand() * 1.6f, (frand() - 0.5f) * 1.6f);
     f->life = 0.8f + frand() * 0.8f; f->col = frand() < 0.5f ? v3(1.0f, 0.62f, 0.15f) : v3(1.0f, 0.85f, 0.35f);
     f->size = 0.018f + frand() * 0.014f; f->emis = true; f->gs = 0.30f;
+}
+static void fx_goldspark(V3 p)
+{
+    Fx *f = NULL;
+    for (int k = 0; k < MAX_FX; k++) if (g_fx[k].life <= 0) { f = &g_fx[k]; break; }
+    if (!f) return;
+    f->p = p; f->v = v3((frand() - 0.5f) * 0.9f, 0.8f + frand() * 1.4f, (frand() - 0.5f) * 0.9f);
+    f->life = 0.9f + frand() * 0.8f; f->col = frand() < 0.5f ? v3(1.0f, 0.82f, 0.25f) : v3(1.0f, 0.95f, 0.55f);
+    f->size = 0.02f + frand() * 0.016f; f->emis = true; f->gs = 0.10f;
 }
 static void fx_smoke(V3 p)
 {
@@ -1333,14 +1254,8 @@ static bool ray_obb(const PartBox *b, V3 o, V3 d, float *tout)
 }
 
 typedef struct { float t; int zi, part; V3 pt; } Hit;      /* zi = -1: cenario */
-static bool g_zboxes_valid;
-static void zombies_collect(void);
 static bool cast_ray(V3 o, V3 d, Hit *hit)
 {
-    if (!g_zboxes_valid) {
-        zombies_collect();
-        g_zboxes_valid = true;
-    }
     float best = 80.0f; bool found = false;
     hit->zi = -1; hit->part = -1;
     for (int i = 0; i < g_nsolids; i++) {
@@ -1909,7 +1824,7 @@ static void gib_update(float dt)
         g->life -= dt;
         if (g->life <= 0.0f) { g->used = false; continue; }
         if (g->rest) continue;
-        float hy = g->kind == GIB_HEAD ? 0.21f : (g->kind == GIB_ARM ? 0.16f : 0.30f);     /* altura do centro ao repouso */
+        float hy = (g->kind == GIB_HEAD ? 0.21f : (g->kind == GIB_ARM ? 0.16f : 0.30f)) * 0.8f;   /* altura do centro ao repouso */
         g->v.y -= 12.0f * dt;
         g->p = vadd(g->p, vmul(g->v, dt));
         g->rot = vadd(g->rot, vmul(g->rv, dt));
@@ -1922,7 +1837,7 @@ static void gib_update(float dt)
                 g->rest = true; g->v = v3(0, 0, 0);
                 float q = PI_F * 0.5f;
                 g->rot.x = floorf(g->rot.x / q + 0.5f) * q; g->rot.z = floorf(g->rot.z / q + 0.5f) * q;
-                if (g->kind != GIB_HEAD) g->p.y = 0.15f;
+                if (g->kind != GIB_HEAD) g->p.y = 0.12f;
             }
         }
     }
@@ -1934,7 +1849,7 @@ static void gib_draw(MATRIX view)
         if (!g->used) continue;
         Xf x = xf_world(view, true);
         xf_translate(&x, g->p);
-        xf_rotx(&x, g->rot.x); xf_roty(&x, g->rot.y); xf_rotz(&x, g->rot.z);
+        xf_rotx(&x, g->rot.x); xf_roty(&x, g->rot.y); xf_rotz(&x, g->rot.z); xf_scale(&x, 0.8f);
         V3 flesh = hex3(0x8e1f1f), bone = hex3(0xd6ccb0);
         if (g->kind == GIB_HEAD) {
             V3 pal[5] = { g->col, g->col, g->col, flesh, bone };
@@ -2033,7 +1948,7 @@ static void zombie_spawn(void)
     z->skin = hex3(0x4D634D);                      /* verde: cabeca e bracos */
     z->shirt = hex3(0x382E22);                     /* marrom: torso */
     z->pants = hex3(0x382E22);                     /* marrom: pernas */
-    z->scale = 0.96f + frand() * 0.12f;
+    z->scale = 0.78f + frand() * 0.04f;            /* altura 1.40-1.47 m: poucos cm abaixo dos olhos do jogador (1.50 m) */
     float bd2 = -1; V3 best = v3(0, 0, 0);
     for (int i = 0; i < 6; i++) {
         float a = frand() * TAU_F;
@@ -2098,7 +2013,7 @@ static void zombie_update(Zombie *z, float dt)
     if (z->burn > 0.0f) {                                  /* em chamas (bomba): cambaleia, nao ataca e morre queimado */
         z->burn -= dt; z->flinch = 1.0f;
         if (hypotf(P.x - z->pos.x, P.z - z->pos.z) < 40.0f && frand() < dt * 26.0f)
-            fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.5f, 0.2f + frand() * 1.5f, z->pos.z + (frand() - 0.5f) * 0.5f));
+            fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.5f, 0.2f + frand() * 1.2f, z->pos.z + (frand() - 0.5f) * 0.5f));
         if (z->burn <= 0.0f) {
             z->dead = true; z->dieT = 0; z->burn = 1.8f; g_kills++;
             SFX(SND_KILL, 0.6f);
@@ -2404,7 +2319,7 @@ static void draw_shadows(MATRIX view)
 {
     if (!g_shtex) return;
     MATRIX m = view;
-    t3_set_matrix(&m);
+    tiny3d_SetMatrixModelView(&m);
     tiny3d_SetTextureWrap(0, g_shoff, 64, 64, 64 * 4, TINY3D_TEX_FORMAT_A8R8G8B8, TEXTWRAP_CLAMP, TEXTWRAP_CLAMP, TEXTURE_LINEAR);
     g_bo = 0;
     /* a lua esta em (-60,55,30): a sombra cai para o lado oposto */
@@ -2545,6 +2460,240 @@ static void do_swap(void)
     if (swT >= 0) return;
     { int n = W; do { n = (n + 1) % 4; } while (!g_own[n]); swT = n; }
     kT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; sLd = sFin = false; snd_stop_tag(TAG_CLIP);
+}
+/* ------------------------------------------------------------------------ */
+/*  CAIXA MISTERIOSA: 950 pontos; a tampa abre, armas trocam subindo ate uma */
+/*  altura, continuam trocando no ar, param; pegue ou ela desce e fecha.     */
+/* ------------------------------------------------------------------------ */
+static const float ZB_BODY_V[194][3] = {
+  {-0.5561f,0.4243f,-0.2798f}, {0.6022f,0.4064f,-0.2428f}, {0.6086f,0.0903f,-0.2428f}, {-0.5496f,0.1082f,-0.2798f},
+  {0.5841f,0.4040f,-0.1775f}, {-0.5741f,0.4219f,-0.2146f}, {-0.5676f,0.1058f,-0.2146f}, {0.5906f,0.0879f,-0.1775f},
+  {-0.5803f,0.4246f,0.1487f}, {0.5779f,0.4051f,0.1858f}, {0.5840f,0.0890f,0.1858f}, {-0.5743f,0.1085f,0.1487f},
+  {0.5599f,0.4028f,0.2511f}, {-0.5983f,0.4223f,0.2140f}, {-0.5923f,0.1062f,0.2140f}, {0.5659f,0.0866f,0.2511f},
+  {-0.5783f,0.1831f,0.1879f}, {0.5798f,0.1445f,0.2319f}, {0.6167f,0.1316f,-0.1960f}, {-0.5415f,0.1702f,-0.2401f},
+  {0.5619f,0.0792f,0.2297f}, {-0.5962f,0.1177f,0.1856f}, {-0.5594f,0.1048f,-0.2424f}, {0.5987f,0.0662f,-0.1983f},
+  {-0.5661f,0.4229f,-0.2131f}, {-0.5216f,0.3834f,-0.2341f}, {-0.5341f,0.1102f,-0.2354f}, {-0.5599f,0.1068f,-0.2142f},
+  {-0.5448f,0.3833f,0.1599f}, {-0.5849f,0.4226f,0.1588f}, {-0.5773f,0.1066f,0.1611f}, {-0.5567f,0.1101f,0.1618f},
+  {0.5525f,0.4060f,-0.1846f}, {0.5991f,0.4082f,-0.2055f}, {0.6098f,0.0903f,-0.2052f}, {0.5651f,0.1298f,-0.1854f},
+  {0.5762f,0.4072f,0.1885f}, {0.5335f,0.4069f,0.1873f}, {0.5476f,0.1296f,0.1900f}, {0.5872f,0.0903f,0.1920f},
+  {0.0274f,0.0984f,0.0106f}, {0.0881f,0.0984f,0.2304f}, {0.0881f,0.0035f,0.2304f}, {0.0274f,0.0035f,0.0106f},
+  {-0.0274f,0.0984f,0.2623f}, {-0.0881f,0.0984f,0.0425f}, {-0.0881f,0.0035f,0.0425f}, {-0.0274f,0.0035f,0.2623f},
+  {-0.5306f,0.0984f,0.1410f}, {-0.5374f,0.0984f,-0.0869f}, {-0.5374f,0.0035f,-0.0869f}, {-0.5306f,0.0035f,0.1410f},
+  {-0.4176f,0.0984f,-0.0906f}, {-0.4107f,0.0984f,0.1374f}, {-0.4107f,0.0035f,0.1374f}, {-0.4176f,0.0035f,-0.0906f},
+  {-0.3563f,0.0984f,0.0611f}, {-0.2016f,0.0984f,-0.1064f}, {-0.2016f,0.0035f,-0.1064f}, {-0.3563f,0.0035f,0.0611f},
+  {-0.1135f,0.0984f,-0.0251f}, {-0.2683f,0.0984f,0.1424f}, {-0.2683f,0.0035f,0.1424f}, {-0.1135f,0.0035f,-0.0251f},
+  {0.3269f,0.0945f,0.1151f}, {0.3200f,0.0945f,-0.1128f}, {0.3200f,-0.0004f,-0.1128f}, {0.3269f,-0.0004f,0.1151f},
+  {0.4399f,0.0945f,-0.1164f}, {0.4468f,0.0945f,0.1115f}, {0.4468f,-0.0004f,0.1115f}, {0.4399f,-0.0004f,-0.1164f},
+  {-0.5031f,0.4228f,0.2177f}, {-0.4369f,0.4228f,0.2177f}, {-0.4369f,0.4235f,0.2182f}, {-0.5031f,0.4235f,0.2182f},
+  {-0.4369f,0.1088f,0.2235f}, {-0.5031f,0.1088f,0.2235f}, {-0.5031f,0.1088f,0.1917f}, {-0.4369f,0.1088f,0.1917f},
+  {-0.5031f,0.4079f,0.2510f}, {-0.4369f,0.4079f,0.2510f}, {-0.4369f,0.4081f,0.2169f}, {-0.5031f,0.4081f,0.2169f},
+  {-0.4708f,0.3913f,0.2448f}, {-0.4658f,0.4037f,0.2501f}, {-0.4644f,0.3892f,0.2541f}, {-0.4649f,0.3747f,0.2459f},
+  {-0.4827f,0.3751f,0.2478f}, {-0.4821f,0.3881f,0.2455f}, {-0.4858f,0.3971f,0.2518f}, {-0.4802f,0.3950f,0.2541f},
+  {-0.4854f,0.3954f,0.2490f}, {-0.4694f,0.3241f,0.2364f}, {-0.4644f,0.3364f,0.2417f}, {-0.4630f,0.3220f,0.2457f},
+  {-0.4635f,0.3075f,0.2375f}, {-0.4814f,0.3078f,0.2394f}, {-0.4807f,0.3209f,0.2371f}, {-0.4844f,0.3299f,0.2434f},
+  {-0.4788f,0.3278f,0.2457f}, {-0.4840f,0.3282f,0.2407f}, {-0.4694f,0.2609f,0.2325f}, {-0.4644f,0.2733f,0.2378f},
+  {-0.4630f,0.2588f,0.2418f}, {-0.4635f,0.2444f,0.2336f}, {-0.4814f,0.2447f,0.2355f}, {-0.4807f,0.2577f,0.2332f},
+  {-0.4844f,0.2668f,0.2395f}, {-0.4788f,0.2647f,0.2418f}, {-0.4840f,0.2651f,0.2367f}, {-0.4694f,0.1934f,0.2268f},
+  {-0.4644f,0.2058f,0.2321f}, {-0.4630f,0.1913f,0.2360f}, {-0.4635f,0.1769f,0.2279f}, {-0.4814f,0.1772f,0.2297f},
+  {-0.4807f,0.1902f,0.2274f}, {-0.4844f,0.1992f,0.2337f}, {-0.4788f,0.1972f,0.2360f}, {-0.4840f,0.1975f,0.2310f},
+  {-0.4694f,0.1238f,0.2167f}, {-0.4644f,0.1362f,0.2220f}, {-0.4630f,0.1217f,0.2260f}, {-0.4635f,0.1073f,0.2178f},
+  {-0.4814f,0.1076f,0.2197f}, {-0.4807f,0.1206f,0.2174f}, {-0.4844f,0.1296f,0.2237f}, {-0.4788f,0.1276f,0.2260f},
+  {-0.4840f,0.1279f,0.2209f}, {0.3704f,0.1141f,0.2435f}, {0.3755f,0.1264f,0.2488f}, {0.3769f,0.1120f,0.2528f},
+  {0.3763f,0.0975f,0.2446f}, {0.3585f,0.0978f,0.2465f}, {0.3591f,0.1109f,0.2442f}, {0.3555f,0.1199f,0.2505f},
+  {0.3611f,0.1178f,0.2528f}, {0.3559f,0.1182f,0.2477f}, {0.3704f,0.1836f,0.2536f}, {0.3755f,0.1960f,0.2589f},
+  {0.3769f,0.1816f,0.2629f}, {0.3763f,0.1671f,0.2547f}, {0.3585f,0.1674f,0.2566f}, {0.3591f,0.1805f,0.2543f},
+  {0.3555f,0.1895f,0.2606f}, {0.3611f,0.1874f,0.2629f}, {0.3559f,0.1878f,0.2578f}, {0.3704f,0.2512f,0.2593f},
+  {0.3755f,0.2635f,0.2646f}, {0.3769f,0.2491f,0.2686f}, {0.3763f,0.2346f,0.2604f}, {0.3585f,0.2349f,0.2623f},
+  {0.3591f,0.2480f,0.2600f}, {0.3555f,0.2570f,0.2663f}, {0.3611f,0.2549f,0.2686f}, {0.3559f,0.2553f,0.2636f},
+  {0.3704f,0.3143f,0.2633f}, {0.3755f,0.3267f,0.2686f}, {0.3769f,0.3122f,0.2725f}, {0.3763f,0.2977f,0.2644f},
+  {0.3585f,0.2981f,0.2662f}, {0.3591f,0.3111f,0.2639f}, {0.3555f,0.3201f,0.2702f}, {0.3611f,0.3180f,0.2725f},
+  {0.3559f,0.3184f,0.2675f}, {0.3691f,0.3815f,0.2716f}, {0.3741f,0.3939f,0.2769f}, {0.3755f,0.3794f,0.2809f},
+  {0.3749f,0.3650f,0.2727f}, {0.3571f,0.3653f,0.2746f}, {0.3578f,0.3783f,0.2723f}, {0.3541f,0.3873f,0.2786f},
+  {0.3597f,0.3853f,0.2809f}, {0.3545f,0.3856f,0.2758f}, {0.3368f,0.4130f,0.2445f}, {0.4029f,0.4130f,0.2445f},
+  {0.4029f,0.4137f,0.2451f}, {0.3368f,0.4137f,0.2451f}, {0.4029f,0.0990f,0.2504f}, {0.3368f,0.0990f,0.2504f},
+  {0.3368f,0.0990f,0.2186f}, {0.4029f,0.0990f,0.2186f}, {0.3368f,0.3981f,0.2778f}, {0.4029f,0.3981f,0.2778f},
+  {0.4029f,0.3983f,0.2438f}, {0.3368f,0.3983f,0.2438f}, {-0.7377f,0.0988f,-0.0429f}, {-0.6915f,0.3124f,-0.1078f},
+  {-0.6943f,0.2854f,-0.1988f}, {-0.7404f,0.0717f,-0.1338f}, {-0.5742f,0.2882f,-0.1042f}, {-0.6203f,0.0745f,-0.0392f},
+  {-0.6230f,0.0475f,-0.1302f}, {-0.5769f,0.2611f,-0.1952f},
+};
+static const unsigned short ZB_BODY_T[900] = {
+  0,1,2,0,2,3,4,5,6,4,6,7,1,4,7,1,7,2,5,0,3,5,3,6,5,4,1,5,1,0,
+  7,6,3,7,3,2,8,9,10,8,10,11,12,13,14,12,14,15,9,12,15,9,15,10,13,8,11,13,11,14,
+  13,12,9,13,9,8,15,14,11,15,11,10,16,17,18,16,18,19,20,21,22,20,22,23,17,20,23,17,23,18,
+  21,16,19,21,19,22,21,20,17,21,17,16,23,22,19,23,19,18,24,25,26,24,26,27,28,29,30,28,30,31,
+  25,28,31,25,31,26,29,24,27,29,27,30,29,28,25,29,25,24,31,30,27,31,27,26,32,33,34,32,34,35,
+  36,37,38,36,38,39,33,36,39,33,39,34,37,32,35,37,35,38,37,36,33,37,33,32,39,38,35,39,35,34,
+  40,41,42,40,42,43,44,45,46,44,46,47,41,44,47,41,47,42,45,40,43,45,43,46,45,44,41,45,41,40,
+  47,46,43,47,43,42,48,49,50,48,50,51,52,53,54,52,54,55,49,52,55,49,55,50,53,48,51,53,51,54,
+  53,52,49,53,49,48,55,54,51,55,51,50,56,57,58,56,58,59,60,61,62,60,62,63,57,60,63,57,63,58,
+  61,56,59,61,59,62,61,60,57,61,57,56,63,62,59,63,59,58,64,65,66,64,66,67,68,69,70,68,70,71,
+  65,68,71,65,71,66,69,64,67,69,67,70,69,68,65,69,65,64,71,70,67,71,67,66,72,73,74,72,74,75,
+  76,77,78,76,78,79,73,72,80,73,80,81,77,76,81,77,81,80,74,73,81,74,81,82,76,79,82,76,82,81,
+  75,74,82,75,82,83,79,78,83,79,83,82,72,75,83,72,83,80,78,77,80,78,80,83,87,84,85,86,87,85,
+  86,88,87,84,87,88,86,91,88,84,88,89,88,92,89,91,90,88,90,92,88,92,84,89,92,85,84,90,85,92,
+  91,86,85,91,85,90,96,93,94,95,96,94,95,97,96,93,96,97,95,100,97,93,97,98,97,101,98,100,99,97,
+  99,101,97,101,93,98,101,94,93,99,94,101,100,95,94,100,94,99,105,102,103,104,105,103,104,106,105,102,105,106,
+  104,109,106,102,106,107,106,110,107,109,108,106,108,110,106,110,102,107,110,103,102,108,103,110,109,104,103,109,103,108,
+  114,111,112,113,114,112,113,115,114,111,114,115,113,118,115,111,115,116,115,119,116,118,117,115,117,119,115,119,111,116,
+  119,112,111,117,112,119,118,113,112,118,112,117,123,120,121,122,123,121,122,124,123,120,123,124,122,127,124,120,124,125,
+  124,128,125,127,126,124,126,128,124,128,120,125,128,121,120,126,121,128,127,122,121,127,121,126,132,129,130,131,132,130,
+  131,133,132,129,132,133,131,136,133,129,133,134,133,137,134,136,135,133,135,137,133,137,129,134,137,130,129,135,130,137,
+  136,131,130,136,130,135,141,138,139,140,141,139,140,142,141,138,141,142,140,145,142,138,142,143,142,146,143,145,144,142,
+  144,146,142,146,138,143,146,139,138,144,139,146,145,140,139,145,139,144,150,147,148,149,150,148,149,151,150,147,150,151,
+  149,154,151,147,151,152,151,155,152,154,153,151,153,155,151,155,147,152,155,148,147,153,148,155,154,149,148,154,148,153,
+  159,156,157,158,159,157,158,160,159,156,159,160,158,163,160,156,160,161,160,164,161,163,162,160,162,164,160,164,156,161,
+  164,157,156,162,157,164,163,158,157,163,157,162,168,165,166,167,168,166,167,169,168,165,168,169,167,172,169,165,169,170,
+  169,173,170,172,171,169,171,173,169,173,165,170,173,166,165,171,166,173,172,167,166,172,166,171,174,175,176,174,176,177,
+  178,179,180,178,180,181,175,174,182,175,182,183,179,178,183,179,183,182,176,175,183,176,183,184,178,181,184,178,184,183,
+  177,176,184,177,184,185,181,180,185,181,185,184,174,177,185,174,185,182,180,179,182,180,182,185,186,187,188,186,188,189,
+  190,191,192,190,192,193,187,190,193,187,193,188,191,186,189,191,189,192,191,190,187,191,187,186,193,192,189,193,189,188,
+};
+static const unsigned char ZB_BODY_C[300] = {
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,4,4,4,4,4,4,4,4,4,4,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  1,1,1,1,1,1,1,1,1,1,1,1,5,5,5,5,5,5,5,5,5,5,5,5,1,1,1,1,1,1,1,1,1,1,1,1,5,5,5,5,5,5,5,5,5,5,5,5,2,2,2,2,2,2,2,2,2,2,2,2,
+  2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,
+  3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,
+  3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
+};
+static const ZMesh ZB_BODY = { ZB_BODY_V, ZB_BODY_T, ZB_BODY_C, 300, 0.7765f };
+
+static const float ZB_IN_V[66][3] = {
+  {0.5439f,0.1176f,0.1772f}, {0.5439f,0.2391f,0.1772f}, {0.3029f,0.3056f,0.1761f}, {0.3359f,0.1176f,0.1772f},
+  {0.5439f,0.2391f,-0.2354f}, {0.5439f,0.1176f,-0.2354f}, {0.3359f,0.1176f,-0.2354f}, {0.3375f,0.2948f,-0.2354f},
+  {0.1523f,0.2567f,0.1772f}, {0.1523f,0.1176f,0.1772f}, {0.1523f,0.1176f,-0.2354f}, {0.1523f,0.2567f,-0.2354f},
+  {-0.5379f,0.2391f,0.1772f}, {-0.5379f,0.1176f,0.1772f}, {-0.4041f,0.1176f,0.1772f}, {-0.3837f,0.3421f,0.1520f},
+  {-0.5379f,0.1176f,-0.2354f}, {-0.5379f,0.2391f,-0.2354f}, {-0.4041f,0.3105f,-0.2582f}, {-0.4041f,0.1176f,-0.2354f},
+  {-0.1180f,0.1176f,-0.2354f}, {-0.1180f,0.2391f,-0.2354f}, {-0.0210f,0.3183f,-0.2354f}, {-0.0169f,0.1176f,-0.2354f},
+  {-0.1180f,0.2391f,0.1772f}, {-0.1180f,0.1176f,0.1772f}, {-0.0169f,0.1176f,0.1772f}, {-0.0210f,0.3183f,0.1772f},
+  {-0.3343f,0.2931f,-0.2526f}, {-0.3343f,0.1176f,-0.2354f}, {-0.2644f,0.2756f,-0.2471f}, {-0.2644f,0.1176f,-0.2354f},
+  {-0.3343f,0.1176f,0.1772f}, {-0.3343f,0.2931f,0.1600f}, {-0.2644f,0.1176f,0.1772f}, {-0.2644f,0.2756f,0.1655f},
+  {-0.2013f,0.2599f,-0.2420f}, {-0.2013f,0.1176f,-0.2354f}, {-0.2013f,0.1176f,0.1772f}, {-0.2013f,0.2599f,0.1706f},
+  {0.1523f,0.2567f,-0.0593f}, {0.3016f,0.3375f,-0.0582f}, {0.5439f,0.2391f,-0.0593f}, {0.5439f,0.1176f,-0.0593f},
+  {0.3359f,0.1176f,-0.0593f}, {0.1523f,0.1176f,-0.0593f}, {-0.0169f,0.1176f,-0.0593f}, {-0.1180f,0.1176f,-0.0593f},
+  {-0.2013f,0.1176f,-0.0593f}, {-0.2644f,0.1176f,-0.0593f}, {-0.3343f,0.1176f,-0.0593f}, {-0.4041f,0.1176f,-0.0593f},
+  {-0.5379f,0.1176f,-0.0593f}, {-0.5466f,0.2325f,-0.0597f}, {-0.4391f,0.3298f,-0.0802f}, {-0.3343f,0.2931f,-0.0766f},
+  {-0.2688f,0.2579f,-0.0710f}, {-0.2058f,0.2422f,-0.0660f}, {-0.1180f,0.2391f,-0.0593f}, {-0.0289f,0.3536f,-0.0602f},
+  {0.0175f,0.2704f,0.1772f}, {0.0096f,0.3056f,-0.0602f}, {0.0283f,0.3008f,-0.2354f}, {0.0312f,0.1176f,-0.2354f},
+  {0.0312f,0.1176f,-0.0593f}, {0.0312f,0.1176f,0.1772f},
+};
+static const unsigned short ZB_IN_T[384] = {
+  0,1,2,0,2,3,4,5,6,4,6,7,3,2,8,3,8,9,7,6,10,7,10,11,12,13,14,12,14,15,
+  16,17,18,16,18,19,20,21,22,20,22,23,24,25,26,24,26,27,19,18,28,19,28,29,30,31,29,30,29,28,
+  15,14,32,15,32,33,34,35,33,34,33,32,31,30,36,31,36,37,21,20,37,21,37,36,35,34,38,35,38,39,
+  25,24,39,25,39,38,7,11,40,7,40,41,4,7,41,4,41,42,5,4,42,5,42,43,6,5,43,6,43,44,
+  10,6,44,10,44,45,20,23,46,20,46,47,20,47,48,20,48,37,49,31,37,49,37,48,31,49,50,31,50,29,
+  51,19,29,51,29,50,16,19,51,16,51,52,17,16,52,17,52,53,18,17,53,18,53,54,18,54,55,18,55,28,
+  56,30,28,56,28,55,30,56,57,30,57,36,58,21,36,58,36,57,22,21,58,22,58,59,8,2,41,8,41,40,
+  2,1,42,2,42,41,1,0,43,1,43,42,0,3,44,0,44,43,3,9,45,3,45,44,26,25,47,26,47,46,
+  47,25,38,47,38,48,34,49,48,34,48,38,49,34,32,49,32,50,14,51,50,14,50,32,14,13,52,14,52,51,
+  13,12,53,13,53,52,12,15,54,12,54,53,54,15,33,54,33,55,35,56,55,35,55,33,56,35,39,56,39,57,
+  24,58,57,24,57,39,24,27,59,24,59,58,59,27,60,59,60,61,8,40,61,8,61,60,22,59,61,22,61,62,
+  40,11,62,40,62,61,23,22,62,23,62,63,11,10,63,11,63,62,46,23,63,46,63,64,10,45,64,10,64,63,
+  26,46,64,26,64,65,45,9,65,45,65,64,27,26,65,27,65,60,9,8,60,9,60,65,
+};
+static const unsigned char ZB_IN_C[128] = {
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,
+};
+static const ZMesh ZB_IN = { ZB_IN_V, ZB_IN_T, ZB_IN_C, 128, 0.6391f };
+
+static const float ZB_LID_V[8][3] = {
+  {-0.5721f,0.4031f,-0.0746f}, {0.5861f,0.3588f,-0.0376f}, {0.5906f,-0.0710f,-0.0376f}, {-0.5675f,-0.0267f,-0.0747f},
+  {0.5680f,0.3559f,0.0277f}, {-0.5902f,0.4002f,-0.0094f}, {-0.5856f,-0.0296f,-0.0094f}, {0.5726f,-0.0739f,0.0277f},
+};
+static const unsigned short ZB_LID_T[36] = {
+  0,1,2,0,2,3,4,5,6,4,6,7,1,4,7,1,7,2,5,0,3,5,3,6,5,4,1,5,1,0,
+  7,6,3,7,3,2,
+};
+static const unsigned char ZB_LID_C[12] = {
+  0,0,0,0,0,0,0,0,0,0,0,0,
+};
+static const ZMesh ZB_LID = { ZB_LID_V, ZB_LID_T, ZB_LID_C, 12, 0.7131f };
+
+#define MB_HINGE_Y 0.4505f
+#define MB_HINGE_Z -0.2060f
+
+#define MB_PRICE 950
+enum { MB_IDLE, MB_OPEN, MB_ROLL, MB_READY, MB_CLOSE };
+static int mb_st, mb_show, mb_final; static bool mb_wv;
+static float mb_t, mb_lid, mb_h, mb_cyc, mb_glow;
+static void mystery_reset(void) { mb_st = MB_IDLE; mb_wv = false; mb_t = mb_lid = mb_cyc = mb_glow = 0.0f; mb_h = 0.30f; g_mb_k = 0.0f; }
+static bool mb_aim(void)
+{
+    V3 d = vsub(v3(MB_X, 0.45f, MB_Z), g_cam);
+    float L = vlen(d);
+    if (L > 3.6f || L < 0.2f) return false;
+    return vdot(vmul(d, 1.0f / L), g_fwd) > 0.88f;
+}
+static const char *mystery_prompt(void)
+{
+    static char b[48];
+    if (!mb_aim()) return NULL;
+    if (mb_st == MB_IDLE) return P.pts < MB_PRICE ? "CAIXA MISTERIOSA (950) - PONTOS INSUFICIENTES" : "PRESSIONE [QUADRADO] - CAIXA MISTERIOSA (950)";
+    if (mb_st == MB_READY) { snprintf(b, sizeof b, "PRESSIONE [QUADRADO] - PEGAR %s", WNAME[mb_show]); return b; }
+    return NULL;
+}
+static bool mystery_use(void)          /* quadrado olhando para a caixa */
+{
+    if (!mb_aim()) return false;
+    if (mb_st == MB_IDLE) {
+        if (P.pts >= MB_PRICE) {
+            P.pts -= MB_PRICE;
+            mb_st = MB_OPEN; mb_t = 0.0f; mb_h = 0.30f; mb_glow = 1.0f;
+            mb_final = (int)(frand() * 3.0f) % 3; mb_show = (mb_final + 1) % 3;
+            set_msg("CAIXA MISTERIOSA", 1.4f); SFX(SND_BUY, 1.0f); rumble(0, 60, 0.06f);
+        } else { set_msg("PONTOS INSUFICIENTES", 1.2f); SFX(SND_CLICK, 1.0f); }
+        return true;
+    }
+    if (mb_st == MB_READY) {
+        int n = mb_show;
+        if (n == 0) { g_w[0].mag = 30; g_w[0].res = WRES[0]; }
+        else if (n == 1) { g_w[1].mag = 6; g_w[1].res = WRES[1]; }
+        else { if (!g_own[2]) { g_own[2] = true; g_w[2].res = 28; } else g_w[2].res = WRES[2]; g_w[2].mag = 7; }
+        set_msg(WNAME[n], 1.4f); SFX(SND_BUY, 1.0f);
+        if (n != W && swT < 0) { swT = n; kT = -1; rl = -1; sS = 0; mS = 0; lvT = -1.0f; sLd = sFin = false; snd_stop_tag(TAG_CLIP); }
+        else if (n == W) { rl = -1; sS = 0; mS = 0; lvT = -1.0f; }
+        mb_wv = false; mb_st = MB_CLOSE;                /* pegou: a tampa fecha */
+        return true;
+    }
+    return false;                                      /* abrindo/rolando/fechando: quadrado continua recarregando */
+}
+static void mystery_update(float dt)
+{
+    float lt = (mb_st == MB_IDLE || (mb_st == MB_CLOSE && !mb_wv)) ? 0.0f : 1.0f;
+    if (mb_lid < lt) mb_lid = minf_(lt, mb_lid + dt / 0.9f); else if (mb_lid > lt) mb_lid = maxf_(lt, mb_lid - dt / 0.9f);
+    switch (mb_st) {
+    case MB_OPEN:
+        if (mb_lid >= 0.98f) { mb_st = MB_ROLL; mb_t = 0.0f; mb_wv = true; mb_cyc = 0.0f; }
+        break;
+    case MB_ROLL: {
+        mb_t += dt;
+        const float RISE = 2.4f, TOT = 5.2f;                                     /* sobe 2,4 s e continua trocando ate 5,2 s */
+        mb_h = lerpf(0.30f, 1.05f, smooth01(clampf(mb_t / RISE, 0.0f, 1.0f)));
+        mb_cyc -= dt;
+        if (mb_cyc <= 0.0f) {
+            int n; do n = (int)(frand() * 3.0f) % 3; while (n == mb_show);
+            mb_show = n; mb_cyc = lerpf(0.07f, 0.32f, clampf(mb_t / TOT, 0.0f, 1.0f));   /* vai desacelerando */
+            SFX(SND_CLICK, 0.35f);
+        }
+        if (mb_t >= TOT) { mb_show = mb_final; mb_st = MB_READY; mb_t = 0.0f; SFX(SND_BUY, 0.6f); }
+        break; }
+    case MB_READY:
+        mb_t += dt; mb_h = 1.05f + 0.02f * sinf(g_tt * 2.2f);
+        if (mb_t > 9.0f) mb_st = MB_CLOSE;                                       /* demorou: desce e fecha */
+        break;
+    case MB_CLOSE:
+        if (mb_wv) { mb_h -= dt * 0.85f; if (mb_h <= 0.28f) mb_wv = false; }
+        else if (mb_lid <= 0.01f) mb_st = MB_IDLE;
+        break;
+    default: break;
+    }
+    float gt = mb_st == MB_IDLE ? 0.0f : 0.5f;                                   /* brilho amarelo: forte ao comprar, depois suave */
+    if (mb_glow > gt) mb_glow = maxf_(gt, mb_glow - dt * 0.7f); else if (mb_glow < gt) mb_glow = minf_(gt, mb_glow + dt * 1.5f);
+    g_mb_k = mb_glow * (1.9f + 0.25f * sinf(g_tt * 9.0f));
+    if (mb_glow > 0.05f && frand() < dt * 28.0f * mb_glow)
+        fx_goldspark(v3(MB_X + (frand() - 0.5f) * 0.9f, 0.45f, MB_Z + (frand() - 0.5f) * 0.4f));
 }
 static bool aiming_wall_m87(void);
 static bool buy_m87(void)       /* quadrado olhando pra arma na parede (nao depende dos dados do modelo) */
@@ -2734,12 +2883,13 @@ static void gun_pose(float dt)
 /* ------------------------------------------------------------------------ */
 enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD };
 static int g_state = ST_TITLE;
+static float g_cyaw, g_cpitch, g_croll, g_zoom = 1.0f;
+
 static void game_reset(void)
 {
     memset(g_z, 0, sizeof g_z); memset(g_fx, 0, sizeof g_fx);
-    g_zboxes_valid = false;
     P.x = 0; P.z = 6; P.yaw = 0; P.pitch = 0; P.hp = 100; P.hurtT = 0; P.pts = 500; g_peakPts = 500; P.bob = 0;
-    powerup_reset(); memset(g_gib, 0, sizeof g_gib);
+    powerup_reset(); memset(g_gib, 0, sizeof g_gib); mystery_reset();
     g_wave = 0; g_toSpawn = 0; g_brk = 3.0f; g_kills = 0; g_spawnT = 0; g_shake = 0; g_hurtV = 0; g_hitmark = 0; g_msgT = 0; g_survT = 0; g_ptsLast = -1; g_ptsDelta = 0; g_ptsDeltaT = -99.0f;
     g_round_banner_num = 0; g_round_banner_t = 999.0f;
     g_torch = true; mvS = 0; g_dead_flag = false;
@@ -2757,7 +2907,6 @@ static void camera_update(void)
     float cp = cosf(g_cpitch);
     g_fwd = v3(-sinf(g_cyaw) * cp, sinf(g_cpitch), -cosf(g_cyaw) * cp);
     g_zoom = tanf(0.5f * T3D_BASE_FOV_DEG * PI_F / 180.0f) / tanf(0.5f * g_fov * PI_F / 180.0f);
-    update_cull_basis();
 }
 
 static void powerup_pick(int type)
@@ -2778,7 +2927,7 @@ static void powerup_pick(int type)
             if (!z->used || z->dead) continue;
             z->burn = 2.0f + frand() * 2.2f;                    /* pega fogo e morre em 2 a 4 s */
             z->flinch = 1.0f;
-            for (int k = 0; k < 6; k++) fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.6f, 0.3f + frand() * 1.4f, z->pos.z + (frand() - 0.5f) * 0.6f));
+            for (int k = 0; k < 6; k++) fx_flame(v3(z->pos.x + (frand() - 0.5f) * 0.6f, 0.3f + frand() * 1.1f, z->pos.z + (frand() - 0.5f) * 0.6f));
         }
         g_pu_nuking = false;
         add_pts(400);
@@ -2802,6 +2951,55 @@ static void powerup_update(float dt)
         if (frand() < dt * 7.0f) fx_burst(vadd(u->pos, v3(0, 0.1f, 0)), 1, pc[u->type], 0.9f, 0.025f);   /* faiscas: aparecem na nevoa */
     }
 }
+/* ---- icones vetoriais (caveira = morte instantanea, 2x = pontos em dobro): triangulos em [-0.5,0.5], y para cima ---- */
+typedef struct { const float (*p)[2]; const unsigned short *t; int nt; } Icon2D;
+static const float IC_SKULL_P[29][2] = {
+  {-0.4149f,0.5000f}, {-0.4690f,-0.2000f}, {-0.4747f,-0.2046f}, {-0.4701f,-0.2184f}, {-0.4586f,-0.2080f}, {-0.2713f,-0.2023f},
+  {-0.2920f,-0.4494f}, {-0.3057f,-0.4506f}, {-0.3034f,-0.4575f}, {0.2092f,-0.4908f}, {0.2161f,-0.5000f}, {0.2230f,-0.4920f},
+  {0.2391f,-0.4931f}, {0.2391f,-0.4862f}, {0.2218f,-0.4839f}, {0.2241f,-0.3011f}, {0.4506f,-0.3000f}, {0.4471f,-0.2667f},
+  {0.4747f,0.3805f}, {-0.4080f,0.4943f}, {0.2897f,0.0241f}, {0.3379f,-0.0448f}, {0.1448f,-0.1690f}, {0.0874f,-0.0402f},
+  {-0.2368f,0.0690f}, {-0.0586f,-0.0471f}, {-0.1172f,-0.1517f}, {-0.2954f,-0.0057f}, {-0.3057f,-0.0046f},
+};
+static const unsigned short IC_SKULL_T[93] = {
+  24,22,23,20,24,23,1,19,0,17,15,16,14,12,13,14,11,12,14,10,11,14,9,10,14,8,9,14,7,8,
+  14,6,7,14,5,6,4,2,3,4,1,2,28,26,27,28,19,1,15,5,14,5,1,4,5,28,1,5,26,28,
+  24,19,28,24,18,19,17,5,15,17,26,5,25,22,24,20,18,24,26,22,25,21,18,20,21,17,18,17,22,26,
+  17,21,22,
+};
+static const Icon2D IC_SKULL = { IC_SKULL_P, IC_SKULL_T, 31 };
+
+static const float IC_X2_P[37][2] = {
+  {-0.5000f,0.4305f}, {-0.4902f,0.2916f}, {-0.4836f,0.2970f}, {-0.1269f,0.2960f}, {-0.1258f,0.0815f}, {-0.1324f,0.0739f},
+  {-0.4453f,0.0487f}, {-0.4639f,-0.3463f}, {0.0416f,-0.3780f}, {0.0569f,-0.3857f}, {0.0635f,-0.3091f}, {0.1466f,-0.4130f},
+  {0.1586f,-0.4174f}, {0.1575f,-0.4054f}, {0.2670f,-0.2609f}, {0.3950f,-0.4305f}, {0.4059f,-0.4272f}, {0.4978f,-0.3178f},
+  {0.5000f,-0.3080f}, {0.3654f,-0.1296f}, {0.4989f,0.0410f}, {0.4978f,0.0531f}, {0.4923f,0.0509f}, {0.3786f,0.1603f},
+  {0.2659f,-0.0027f}, {0.1368f,0.1603f}, {0.1400f,0.1482f}, {0.0624f,0.0005f}, {0.0711f,-0.0016f}, {0.1751f,-0.1395f},
+  {0.0646f,-0.3003f}, {0.0613f,-0.2194f}, {0.0405f,-0.2237f}, {-0.2899f,-0.2139f}, {-0.2877f,-0.0662f}, {0.0449f,-0.0465f},
+  {0.0405f,0.4294f},
+};
+static const unsigned short IC_X2_T[105] = {
+  32,30,31,28,26,27,26,24,25,24,22,23,22,20,21,22,19,20,19,17,18,19,16,17,19,15,16,19,14,15,
+  19,13,14,13,11,12,13,10,11,10,8,9,10,7,8,2,0,1,2,36,0,33,30,32,29,26,28,29,24,26,
+  29,22,24,29,19,22,29,13,19,29,10,13,3,36,2,3,35,36,30,10,29,30,7,10,4,35,3,33,7,30,
+  33,6,7,5,35,4,5,34,35,34,6,33,34,5,6,
+};
+static const Icon2D IC_X2 = { IC_X2_P, IC_X2_T, 35 };
+
+/* icone no mundo (sem luz), virado para +Z do Xf, com altura/largura maxima = size */
+static void gl_icon3d(const Xf *x, const Icon2D *ic, float size, V3 col)
+{
+    if (g_vtx > VTX_BUDGET) return;
+    if (!cull_ok(x, x->p, size * 0.8f * x->s)) return;
+    wclip_set(x, x->p, size * 0.8f * x->s);
+    t3_mv(x);
+    unsigned c = pack_rgba(col, 1.0f);
+    t3_begin(TINY3D_TRIANGLES);
+    for (int i = 0; i < ic->nt * 3; i++) vtx(ic->p[ic->t[i]][0] * size, ic->p[ic->t[i]][1] * size, 0.0f, c);
+    t3_end();
+    g_wclip = false;
+    g_vtx += ic->nt * 3;
+}
+
 static void powerup_draw(MATRIX view)
 {
     static const V3 pc[PU_COUNT] = { { 0.23f, 0.55f, 1.0f }, { 0.88f, 0.16f, 0.16f }, { 0.96f, 0.77f, 0.09f }, { 0.71f, 1.0f, 0.16f } };
@@ -2815,6 +3013,16 @@ static void powerup_draw(MATRIX view)
         gl_box(&b, v3(0, 1.6f, 0), v3(0.018f, 1.6f, 0.018f), vmul(c, 0.75f), 1);          /* feixe de luz */
         Xf d = xf_world(view, true);
         xf_translate(&d, v3(u->pos.x, u->pos.y + 0.12f * sinf(g_tt * 3.0f + (float)i), u->pos.z));
+        if (u->type == PU_INSTA || u->type == PU_DOUBLE) {          /* icone do usuario: sempre virado para o jogador */
+            const bool sk = u->type == PU_INSTA;
+            xf_roty(&d, atan2f(g_cam.x - u->pos.x, g_cam.z - u->pos.z) + 0.35f * sinf(g_tt * 1.6f + (float)i));
+            Xf dd = d; xf_translate(&dd, v3(0, 0, -0.05f));
+            gl_disc(&dd, v3(0, 0, 0), 0.50f, c, 0.55f, 0.0f, 16);                     /* brilho atras */
+            Xf db = d; xf_translate(&db, v3(0.012f, -0.012f, -0.02f));
+            gl_icon3d(&db, sk ? &IC_SKULL : &IC_X2, sk ? 0.50f : 0.55f, vmul(c, 0.30f));   /* sombra/volume */
+            gl_icon3d(&d, sk ? &IC_SKULL : &IC_X2, sk ? 0.50f : 0.55f, sk ? v3(1.0f, 1.0f, 1.0f) : v3(1.0f, 0.88f, 0.30f));
+            continue;
+        }
         xf_roty(&d, g_tt * 2.2f); xf_rotz(&d, PI_F * 0.25f); xf_rotx(&d, PI_F * 0.25f);
         gl_box(&d, v3(0, 0, 0), v3(0.14f, 0.14f, 0.14f), c, 1);
         gl_box(&d, v3(0, 0, 0), v3(0.078f, 0.078f, 0.078f), v3(1.0f, 1.0f, 1.0f), 1);
@@ -2823,7 +3031,6 @@ static void powerup_draw(MATRIX view)
 
 static void update_play(float dt, const Input *in)
 {
-    g_zboxes_valid = false;
     g_tt += dt;
     {   /* gemidos dos zumbis (mesma logica do HTML: a cada 3-8 s, volume por distancia) */
         static float gt = 3.0f; gt -= dt;
@@ -2855,7 +3062,7 @@ static void update_play(float dt, const Input *in)
     camera_update();
 
     if (in->torch) g_torch = !g_torch;                 /* L1: lanterna */
-    if (in->reload && !buy_m87()) do_reload();
+    if (in->reload && !buy_m87() && !mystery_use()) do_reload();
     if (in->swap) do_swap();
     if (in->buy) do_buy();
 
@@ -2936,7 +3143,8 @@ static void update_play(float dt, const Input *in)
         }
     }
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_update(&g_z[i], dt);
-    powerup_update(dt); gib_update(dt);
+    zombies_collect();
+    powerup_update(dt); gib_update(dt); mystery_update(dt);
     if (g_msgT > 0) g_msgT -= dt;
     if (g_survT > 0) g_survT -= dt;
     if (g_round_banner_t < 999.0f) g_round_banner_t += dt;
@@ -2947,9 +3155,10 @@ static void update_play(float dt, const Input *in)
 /* ------------------------------------------------------------------------ */
 /*  11. ARMA EM PRIMEIRA PESSOA (caixas/cilindros no espaco da camera)      */
 /* ------------------------------------------------------------------------ */
+static bool g_nohands;           /* true: desenha so a arma (sem maos/flash): usado na caixa misteriosa */
 static void muzzle_flash(const Xf *g, V3 at, float size)
 {
-    if (g_flash <= 0.0f) return;
+    if (g_flash <= 0.0f || g_nohands) return;
     Xf f = *g;
     xf_translate(&f, at);
     xf_rotz(&f, frand() * TAU_F);
@@ -3210,13 +3419,11 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
            Nesse caso desenha o triangulo (custa so alguns triangulos extras). */
         V3 na = vadd(vadd(r3_app(&x->r, v3(f[5], f[6], f[7])), r3_app(&x->r, v3(f[13], f[14], f[15]))),
                      r3_app(&x->r, v3(f[21], f[22], f[23])));
-        bool backface = vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f;
-        if (backface && !(x->vs && g_gun_show_backfaces)) continue;   /* costas */
+        if (vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
             V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
-            if (backface && x->vs && g_gun_show_backfaces) nw = vmul(nw, -1.0f);
             in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
             in[k].c = pack_rgba(x->vs ? shade_view(nw, v3(1.0f, 1.0f, 1.0f)) : shade_world(pw[k], nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
             d[k] = x->vs ? -pw[k].z : vdot(vsub(pw[k], g_cam), g_fwd);
@@ -3342,6 +3549,7 @@ static void draw_ak(const Xf *g)
         Xf bp = m; xf_translate(&bp, v3((48 - 85.5f) * AKS, (102.5f - 199) * AKS, 0)); xf_rotz(&bp, .62f);
         gl_box(&bp, v3(0, 0, 0), v3(38 * AKS, 4 * AKS, .02f), M2, 0);
     }
+    if (g_nohands) return;
     /* maos (mesma tecnica do port: bracos como segmentos) */
     gl_box(g, v3(0.012f, -0.072f, -0.108f), v3(0.034f, 0.04f, 0.035f), GL, 0);
     gl_limb(g, v3(0.02f, -0.08f, -0.085f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
@@ -3360,6 +3568,7 @@ static void draw_ak_tex(const Xf *g)
     tm_draw(g, AKB_V, AKB_N0, AKB_N1, 1);                  /* coronha, guarda-maos e empunhadura: madeira */
     if (gp_magvis) { Xf m = *g; xf_translate(&m, v3(0, gp_magoff, 0)); tm_draw(&m, AKM_V, 0, AKM_N0, 0); }
     { float bb = maxf_(gp_hdl, rec * 0.05f); Xf c = *g; xf_translate(&c, v3(0, 0, bb)); tm_draw(&c, AKK_V, 0, AKK_N0, 0); }
+    if (g_nohands) return;
     /* maos */
     gl_box(g, v3(0.0f, -0.052f, -0.145f), v3(0.034f, 0.04f, 0.03f), GL, 0);
     gl_limb(g, v3(0.02f, -0.085f, -0.12f), v3(0.20f, -0.32f, 0.55f), 0.075f, 0.075f, SL);
@@ -3434,6 +3643,7 @@ static void draw_m87(const Xf *g)
         Xf c = *g; xf_translate(&c, v3(0, g_lvY, g_lvZ)); xf_rotx(&c, ang); xf_translate(&c, v3(0, -g_lvY, -g_lvZ));
         tm_draw(&c, MVL_V, 0, MVL_N0, 0);
     }
+    if (g_nohands) return;
     {   /* maos: a direita segura a empunhadura e acompanha a argola da alavanca */
         R3 rr = r3_rx(ang);
         V3 loop = v3(0, g_lpY, g_lpZ), pv = v3(0, g_lvY, g_lvZ);
@@ -3528,6 +3738,7 @@ static void draw_sg(const Xf *g)
     for (int i = 0; i < 5; i++) gl_cylz(g, v3(0, -.022f, -.292f + i * .03f + pz), .0306f, .008f, B, 16, 0);
     gl_box(g, v3(.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0); gl_box(g, v3(-.0205f, -.012f, -.0775f + pz), v3(.0025f, .0045f, .0475f), B2, 0);
     gl_box(g, v3(.0236f, .006f, -.03f + pz), v3(.002f, .01f, .02f), L, 0);
+    if (g_nohands) return;
     /* maos */
     sg_hands(g, pz, -.055f, -.2175f, -.097f, .135f);
     muzzle_flash(g, v3(0, 0, -0.74f), 0.11f);
@@ -3551,6 +3762,7 @@ static void draw_sg_tex(const Xf *g)
     Xf b = *g; xf_translate(&b, v3(0, 0, pz));
     tm_draw(&b, SGP_V, 0, SGP_N0, 2);
     tm_draw(&b, SGP_V, SGP_N0, SGP_N1, 3);
+    if (g_nohands) return;
     sg_hands(g, pz, SG_BOMBA_Y - 0.03f, SG_BOMBA_Z, -0.095f, 0.165f);
     muzzle_flash(g, v3(0, 0, -0.68f), 0.11f);
 }
@@ -3729,7 +3941,7 @@ static void kn_draw(const Xf *x)
 {
     if (!g_nkf) kn_build();
     V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
-    t3_set_matrix(&x->m); g_cx = x;
+    tiny3d_SetMatrixModelView((MATRIX *)&x->m); g_cx = x;
     unsigned col[KN_MAXF]; unsigned char vis[KN_MAXF]; int nq = 0, nt = 0;
     for (int i = 0; i < g_nkf; i++) {
         const KFace *f = &g_kf[i];
@@ -3791,7 +4003,6 @@ static void draw_wall_m87(MATRIX view)
 static void draw_gun(void)
 {
     g_vtx_world = g_vtx; g_vtx = 0;              /* a arma tem orcamento proprio (modelo detalhado) */
-    g_gun_show_backfaces = rl >= 0 || sS != 0 || mS != 0;
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
@@ -3820,7 +4031,82 @@ static void draw_gun(void)
         gl_box(&g, v3(0, 0.010f, 0.200f), v3(0.025f, 0.027f, 0.060f), slv, 0);
     }
     g_nearcull = false; g_t3buf = false;
-    g_gun_show_backfaces = false;
+}
+
+/* ---- caixa misteriosa: armas flutuando (sem maos) e desenho da caixa ---- */
+static void show_weapon(const Xf *g, int n)
+{
+    const bool snh = g_nohands, snc = g_nearcull, smv = gp_magvis;
+    const float s1 = gp_magoff, s2 = gp_hdl, s3 = rec, s4 = gp_lhk, s5 = gp_po, s6 = adsT, s7 = lvT, s8 = mdn;
+    const int s9 = sS;
+    g_nohands = true;                                      /* pose neutra: sem recarga, sem recuo, sem mira */
+    gp_magoff = 0; gp_hdl = 0; rec = 0; gp_lhk = 0; gp_po = 0; adsT = 0; lvT = -1.0f; mdn = 0; gp_magvis = true; sS = 0;
+    if (n == 2) {
+#ifdef HAVE_M87
+        if (g_akt_ok) draw_m87(g); else
+#endif
+        draw_sg(g);
+    } else if (n == 0) {
+#ifdef HAVE_AKTEX
+        if (g_akt_ok) draw_ak_tex(g); else
+#endif
+        draw_ak(g);
+    } else {
+#ifdef HAVE_SG
+        if (g_akt_ok) draw_sg_tex(g); else
+#endif
+        draw_sg(g);
+    }
+    g_nohands = snh; g_nearcull = snc; gp_magvis = smv;
+    gp_magoff = s1; gp_hdl = s2; rec = s3; gp_lhk = s4; gp_po = s5; adsT = s6; lvT = s7; mdn = s8; sS = s9;
+}
+/* feixe de luz: faixa vertical com alfa de a (base) a 0 (topo), virada para +Z do Xf */
+static void gl_beam(const Xf *x, float h, float r0, float r1, V3 col, float a)
+{
+    if (g_vtx > VTX_BUDGET + 6000) return;
+    if (!cull_ok(x, vadd(x->p, v3(0, h * 0.5f, 0)), h)) return;
+    wclip_set(x, vadd(x->p, v3(0, h * 0.5f, 0)), h);
+    t3_mv(x);
+    unsigned cb = pack_rgba(col, a), ct = pack_rgba(col, 0.0f);
+    t3_begin(TINY3D_QUADS);
+    vtx(-r0, 0, 0, cb); vtx(r0, 0, 0, cb); vtx(r1, h, 0, ct); vtx(-r1, h, 0, ct);
+    t3_end();
+    g_wclip = false; g_vtx += 4;
+}
+static void mystery_draw(MATRIX view)
+{
+    if (hypotf(g_cam.x - MB_X, g_cam.z - MB_Z) > 60.0f) return;
+    static const unsigned pc[6] = { 0x6b4423, 0x8f3f2e, 0x2b2d31, 0xc9a24a, 0x3b2615, 0x7a3426 };
+    V3 pal[6]; for (int i = 0; i < 6; i++) pal[i] = hex3(pc[i]);
+    Xf b = xf_world(view, true);
+    xf_translate(&b, v3(MB_X, 0.0f, MB_Z)); xf_roty(&b, MB_YAW);
+    gl_meshz(&b, &ZB_BODY, false, pal);
+    {   /* interior: escuro fechada; ouro brilhante aberta/comprada */
+        V3 ic = vlerp(hex3(0x140d07), hex3(0xffc94a), clampf(mb_lid * 0.85f + mb_glow * 0.5f, 0.0f, 1.0f));
+        const V3 ip[6] = { ic, ic, ic, ic, ic, ic };
+        g_mesh_emis = true; gl_meshz(&b, &ZB_IN, false, ip); g_mesh_emis = false;
+    }
+    {   /* tampa: gira na dobradica de tras (90 graus = fechada, passa um pouco da vertical quando aberta) */
+        Xf l = b; xf_translate(&l, v3(0.0f, MB_HINGE_Y, MB_HINGE_Z));
+        float s = smooth01(mb_lid);
+        xf_rotx(&l, (PI_F * 0.5f) * (1.0f - s) - 0.30f * s);
+        gl_meshz(&l, &ZB_LID, false, pal);
+    }
+    if (mb_wv) {                                           /* arma flutuando + halo dourado */
+        float yaw = atan2f(g_cam.x - MB_X, g_cam.z - MB_Z);
+        Xf hh = xf_world(view, true);
+        xf_translate(&hh, v3(MB_X, mb_h, MB_Z)); xf_roty(&hh, yaw);
+        gl_disc(&hh, v3(0, 0, -0.18f), 0.70f, v3(1.0f, 0.80f, 0.25f), 0.55f, 0.0f, 20);
+        Xf w = xf_world(view, true);
+        xf_translate(&w, v3(MB_X, mb_h, MB_Z)); xf_roty(&w, MB_YAW + PI_F * 0.5f + 0.25f * sinf(g_tt * 1.3f));
+        xf_translate(&w, v3(0, 0, 0.27f));                 /* centra a arma (o modelo fica entre z -0.72 e +0.18) */
+        show_weapon(&w, mb_show);
+    }
+    if (mb_glow > 0.02f) {                                 /* feixe de luz amarelo */
+        Xf bm = xf_world(view, true);
+        xf_translate(&bm, v3(MB_X, 0.42f, MB_Z)); xf_roty(&bm, atan2f(g_cam.x - MB_X, g_cam.z - MB_Z));
+        gl_beam(&bm, 3.4f, 0.42f, 0.16f, v3(1.0f, 0.82f, 0.28f), 0.42f * clampf(mb_glow * 1.4f, 0.0f, 1.0f));
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3904,6 +4190,16 @@ static void rect_g(float x, float y, float w, float h, unsigned ctl, unsigned ct
     t3_end();
 }
 static void rect2d(float x, float y, float w, float h, unsigned c) { rect_g(x, y, w, h, c, c, c, c); }
+/* icone 2D no HUD (centro cx,cy; tamanho size); segue a zona segura */
+static void hud_icon(const Icon2D *ic, float cx, float cy, float size, unsigned col)
+{
+    t3_begin(TINY3D_TRIANGLES);
+    for (int i = 0; i < ic->nt * 3; i++) {
+        float px = ic->p[ic->t[i]][0], py = ic->p[ic->t[i]][1];
+        vtx(HX(cx + px * size), HY(cy - py * size), 0, col);
+    }
+    t3_end();
+}
 
 /* largura de avanco de cada caractere (unidades de 1/48 da altura da celula) */
 #define FONT_DRAW_K 1.15f
@@ -14934,7 +15230,7 @@ static void hud_begin(void)
 {
     MATRIX id = MatrixIdentity();
     tiny3d_Project2D();
-    t3_set_matrix(&id);
+    tiny3d_SetMatrixModelView(&id);
 }
 
 static void hud_play(void)
@@ -15007,13 +15303,22 @@ static void hud_play(void)
         unsigned a = (unsigned)(clampf(g_survT / 0.5f, 0, 1) * 255.0f);
         text_c(SCR_W * 0.5f, 188, 14, 26, 0xe9e3d000u | a, "RODADA SOBREVIVIDA");
     }
-    {   /* power-ups ativos */
-        float ty = 428.0f;
-        if (g_instaT > 0.0f) { snprintf(b, sizeof b, "MORTE INSTANT\302NEA  %d", (int)ceilf(g_instaT)); text_c(SCR_W * 0.5f, ty, 12, 16, 0xe84a3aff, b); ty += 20.0f; }
-        if (g_doubleT > 0.0f) { snprintf(b, sizeof b, "PONTOS EM DOBRO  %d", (int)ceilf(g_doubleT)); text_c(SCR_W * 0.5f, ty, 12, 16, 0xf5c518ff, b); }
+    {   /* power-ups ativos: icones no topo, com barra de tempo; piscam nos ultimos 5 s */
+        struct { const Icon2D *ic; float t; unsigned bar; } act[2]; int na = 0;
+        if (g_instaT > 0.0f)  { act[na].ic = &IC_SKULL; act[na].t = g_instaT;  act[na].bar = 0xe84a3a00u; na++; }
+        if (g_doubleT > 0.0f) { act[na].ic = &IC_X2;    act[na].t = g_doubleT; act[na].bar = 0xf5c51800u; na++; }
+        for (int i = 0; i < na; i++) {
+            float cx = SCR_W * 0.5f + ((float)i - (na - 1) * 0.5f) * 62.0f, cy = 40.0f;
+            if (act[i].t < 5.0f && ((int)(act[i].t * 5.0f) & 1)) continue;
+            rect2d(cx - 26, cy - 26, 52, 52, 0x00000080u);                              /* fundo */
+            hud_icon(act[i].ic, cx, cy - 3.0f, 38.0f, 0xffffffffu);
+            rect2d(cx - 22, cy + 18, 44, 4, 0x00000099u);
+            rect2d(cx - 22, cy + 18, 44.0f * clampf(act[i].t / 30.0f, 0.0f, 1.0f), 4, act[i].bar | 0xffu);
+        }
     }
     if (!g_own[2] && aiming_wall_m87())
         text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, P.pts < 1500 ? "M1887 (1500) - PONTOS INSUFICIENTES" : "PRESSIONE [QUADRADO] - COMPRAR M1887 (1500)");
+    { const char *mp = mystery_prompt(); if (mp) text_c(SCR_W * 0.5f, 396, 14, 18, 0xe8c25aff, mp); }
     if (hypotf(P.x - SHOP_X, P.z - SHOP_Z) < 2.4f) {
         bool full = g_w[0].res >= WRES[0] && g_w[1].res >= WRES[1] && (!g_own[2] || g_w[2].res >= WRES[2]);
         text_c(SCR_W * 0.5f, 372, 14, 18, COL_TXT, full ? "MUNI\307\303O CHEIA"
@@ -15167,7 +15472,6 @@ static void title_camera(void)
     g_cyaw = g_tt * 0.12f; g_cpitch = -0.04f; g_croll = 0;
     g_fwd = v3(-sinf(g_cyaw) * cosf(g_cpitch), sinf(g_cpitch), -cosf(g_cyaw) * cosf(g_cpitch));
     g_zoom = tanf(0.5f * T3D_BASE_FOV_DEG * PI_F / 180.0f) / tanf(0.5f * FOV_HIP * PI_F / 180.0f);
-    update_cull_basis();
     g_flash = 0;
 }
 
@@ -15218,6 +15522,7 @@ static void render_frame(void)
     draw_shadows(view);
     zombies_draw(view);
     gib_draw(view);
+    mystery_draw(view);
     fx_draw(view);
     powerup_draw(view);
 #ifdef HAVE_M87

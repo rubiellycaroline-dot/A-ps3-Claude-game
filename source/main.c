@@ -460,7 +460,7 @@ static const signed char FV[6][4][3] = {
 #define WSIDE_K 2.5f         /* guard band: |x|,|y| <= K*profundidade/zoom (limita as coordenadas de tela) */
 typedef struct { float x, y, z; unsigned c; float cx, cy, cz; } T3V;
 static bool g_nearcull;
-static bool g_gun_show_backfaces;
+static bool g_twoside;      /* true: nao descarta faces de costas (arma girando na recarga/troca: nada some) */
 static bool g_wclip;          /* objeto de MUNDO perto da camera / grande: recortar no t3_end() */
 static float g_t3zoom = 1.0f; /* zoom da view atual (render_frame atualiza) */
 static const Xf *g_cx;
@@ -587,7 +587,7 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
         V3 nw = r3_app(&x->r, n);
         V3 fl = v3(c.x + n.x * h.x, c.y + n.y * h.y, c.z + n.z * h.z);
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(fl, x->s)));
-        vis[f] = vdot(nw, vsub(eye, fw)) > 0.0f;
+        vis[f] = g_twoside || vdot(nw, vsub(eye, fw)) > 0.0f;
         if (!vis[f]) continue;
         nv++;
         V3 cc = mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base));
@@ -636,7 +636,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         V3 nw = r3_app(&x->r, n);
         float rm = (rt + rb) * 0.5f;
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3(c.x + n.x * rm, c.y, c.z + n.z * rm), x->s)));
-        vis[i] = vdot(nw, vsub(eye, fw)) > 0.0f;
+        vis[i] = g_twoside || vdot(nw, vsub(eye, fw)) > 0.0f;
         if (!vis[i]) continue;
         nv++;
         V3 cc = mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base));
@@ -1786,7 +1786,10 @@ static void gl_meshz(const Xf *x, const ZMesh *m, bool mir, const V3 *pal)
         float nl = vlen(nn);
         if (nl < 1e-12f) continue;
         nn = vmul(nn, 1.0f / nl);
-        if (vdot(nn, vsub(eye, wa)) <= 0.0f) continue;                      /* de costas: nao desenha */
+        if (vdot(nn, vsub(eye, wa)) <= 0.0f) {                              /* de costas */
+            if (!g_twoside) continue;
+            nn = vmul(nn, -1.0f); V3 tt = b; b = c; c = tt;                  /* duas faces: vira para o olho */
+        }
         V3 cen = vmul(vadd(vadd(wa, wb), wc), 1.0f / 3.0f);
         V3 base = pal[m->c[i]];
         unsigned col = pack_rgba(g_mesh_emis ? base : (x->vs ? shade_view(nn, base) : shade_world(cen, nn, base)), 1.0f);
@@ -2433,6 +2436,7 @@ static int mS; static float mT, mU, mdn, lvT = -1.0f; static bool mLd, mFin, lvE
 static int g_pk = 3;                           /* estagio dos sons do bombeamento */
 /* pose da arma (espaco da camera) */
 static float gp_x, gp_y, gp_z, gp_rx, gp_ry, gp_rz, gp_po, gp_magoff, gp_hdl;
+static bool gp_dropVis; static float gp_dropY;   /* carregador antigo caindo na recarga */
 static bool gp_magvis = true;
 static float gp_lhk;
 
@@ -2859,35 +2863,35 @@ static void gun_pose(float dt)
     float bob = P.bob, a = adsT;
     if (W == 0) {
         float dd = 0, ku = rec;
-        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
+        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0; gp_dropVis = false;
         if (rl >= 0) {
             dd = smooth01(rl / 0.15f) * (1.0f - smooth01((rl - 0.85f) / 0.15f));
             if (rl < 0.15f) gp_magoff = 0;
             else if (rl < 0.30f) gp_magoff = -0.25f * smooth01((rl - 0.15f) / 0.15f);
-            else if (rl < 0.50f) { gp_magoff = -0.25f; gp_magvis = false; }
+            else if (rl < 0.50f) { gp_magoff = -0.25f; gp_dropVis = true; gp_dropY = -0.25f - 0.9f * smooth01((rl - 0.30f) / 0.20f); }   /* o antigo cai, o novo ja esta na mao */
             else if (rl < 0.70f) gp_magoff = -0.25f * (1.0f - smooth01((rl - 0.5f) / 0.2f));
             gp_lhk = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.75f) / 0.15f));
             if (!tac && rl > 0.8f && rl < 0.95f) gp_hdl = 0.05f * sinf((rl - 0.8f) / 0.15f * PI_F);
         }
         gp_x = (0.14f - 0.05f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
         gp_y = -0.2f + a * (0.2f - 0.095f) + 0.06f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.012f + brth * 0.003f;
-        gp_z = -0.28f + a * 0.33f + 0.03f * dd + ku * 0.055f;
-        gp_rx = ku * 0.16f + 0.3f * dd + brth * 0.004f; gp_ry = -0.12f * dd; gp_rz = 0.25f * dd;
+        gp_z = -0.28f + a * 0.33f - 0.015f * dd + ku * 0.055f;                       /* na recarga a arma se afasta (nao encosta no plano near) */
+        gp_rx = ku * 0.16f + 0.22f * dd + brth * 0.004f; gp_ry = -0.10f * dd; gp_rz = 0.20f * dd;
     } else if (W == 4) {                                   /* M1911 */
         float dd = 0, ku = rec;
-        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
+        gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0; gp_dropVis = false;
         if (rl >= 0) {
             dd = smooth01(rl / 0.15f) * (1.0f - smooth01((rl - 0.85f) / 0.15f));
             if (rl < 0.15f) gp_magoff = 0;
             else if (rl < 0.30f) gp_magoff = -0.18f * smooth01((rl - 0.15f) / 0.15f);
-            else if (rl < 0.50f) { gp_magoff = -0.18f; gp_magvis = false; }
+            else if (rl < 0.50f) { gp_magoff = -0.18f; gp_dropVis = true; gp_dropY = -0.18f - 0.7f * smooth01((rl - 0.30f) / 0.20f); }
             else if (rl < 0.70f) gp_magoff = -0.18f * (1.0f - smooth01((rl - 0.5f) / 0.2f));
             gp_lhk = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.75f) / 0.15f));
         }
         gp_x = (0.115f - 0.045f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
-        gp_y = -0.10f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
-        gp_z = -0.34f - a * 0.02f + 0.03f * dd + ku * 0.045f;
-        gp_rx = ku * 0.20f + 0.45f * dd + brth * 0.004f; gp_ry = -0.10f * dd; gp_rz = 0.20f * dd;
+        gp_y = -0.125f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
+        gp_z = -0.34f - a * 0.02f - 0.01f * dd + ku * 0.045f;
+        gp_rx = ku * 0.20f + 0.32f * dd + brth * 0.004f; gp_ry = -0.08f * dd; gp_rz = 0.15f * dd;
     } else if (W == 2) {
         float dn = mdn, lv = m87_lever();
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
@@ -3278,7 +3282,7 @@ static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float 
         V3 nl = v3(sg * ey / el, -sg * ex / el, 0);
         V3 nw = r3_app(&x->r, nl);
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3((pt[i][0] + pt[j][0]) * 0.5f, (pt[i][1] + pt[j][1]) * 0.5f, z0), x->s)));
-        if (vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
+        if (!g_twoside && vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
         vis[i] = true; nvs++;
         col[i] = pack_rgba(mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base)), 1.0f);
     }
@@ -3288,7 +3292,7 @@ static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float 
         float s = k ? -1.0f : 1.0f;
         V3 nw = r3_app(&x->r, v3(0, 0, s));
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(v3(cx, cy, z0 + s * hz), x->s)));
-        if (vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
+        if (!g_twoside && vdot(nw, vsub(eye, fw)) <= 0.0f) continue;
         cvis[k] = true;
         ccol[k] = pack_rgba(mode ? base : (x->vs ? shade_view(nw, base) : shade_world(fw, nw, base)), 1.0f);
     }
@@ -3464,13 +3468,11 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
            Nesse caso desenha o triangulo (custa so alguns triangulos extras). */
         V3 na = vadd(vadd(r3_app(&x->r, v3(f[5], f[6], f[7])), r3_app(&x->r, v3(f[13], f[14], f[15]))),
                      r3_app(&x->r, v3(f[21], f[22], f[23])));
-        bool backface = vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f;
-        if (backface && !(x->vs && g_gun_show_backfaces)) continue;   /* costas */
+        if (!g_twoside && vdot(gn, na) >= 0.0f && vdot(gn, vsub(x->vs ? v3(0, 0, 0) : g_cam, pw[0])) <= 0.0f) continue;   /* costas */
         TMV in[3]; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = f + k * 8;
             V3 nw = r3_app(&x->r, v3(q[5], q[6], q[7]));
-            if (backface && x->vs && g_gun_show_backfaces) nw = vmul(nw, -1.0f);
             in[k].x = q[0]; in[k].y = q[1]; in[k].z = q[2]; in[k].u = q[3]; in[k].v = q[4];
             in[k].c = pack_rgba(x->vs ? shade_view(nw, v3(1.0f, 1.0f, 1.0f)) : shade_world(pw[k], nw, v3(1.0f, 1.0f, 1.0f)), 1.0f);
             d[k] = x->vs ? -pw[k].z : vdot(vsub(pw[k], g_cam), g_fwd);
@@ -3614,6 +3616,7 @@ static void draw_ak_tex(const Xf *g)
     tm_draw(g, AKB_V, 0, AKB_N0, 0);                       /* corpo: metal */
     tm_draw(g, AKB_V, AKB_N0, AKB_N1, 1);                  /* coronha, guarda-maos e empunhadura: madeira */
     if (gp_magvis) { Xf m = *g; xf_translate(&m, v3(0, gp_magoff, 0)); tm_draw(&m, AKM_V, 0, AKM_N0, 0); }
+    if (gp_dropVis) { Xf m = *g; xf_translate(&m, v3(-0.03f, gp_dropY, 0)); xf_rotz(&m, -0.5f); tm_draw(&m, AKM_V, 0, AKM_N0, 0); }   /* antigo caindo */
     { float bb = maxf_(gp_hdl, rec * 0.05f); Xf c = *g; xf_translate(&c, v3(0, 0, bb)); tm_draw(&c, AKK_V, 0, AKK_N0, 0); }
     if (g_nohands) return;
     /* maos */
@@ -3997,7 +4000,7 @@ static void kn_draw(const Xf *x)
         c = vmul(c, 1.0f / f->cnt);
         V3 nw = r3_app(&x->r, v3(f->n[0], f->n[1], f->n[2]));
         V3 fw = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
-        vis[i] = vdot(nw, vsub(eye, fw)) > 0.0f;
+        vis[i] = g_twoside || vdot(nw, vsub(eye, fw)) > 0.0f;
         if (!vis[i]) continue;
         unsigned cc = KN_COL[f->mat];
         V3 base = v3((float)((cc >> 16) & 255) / 255.0f, (float)((cc >> 8) & 255) / 255.0f, (float)(cc & 255) / 255.0f);
@@ -4948,6 +4951,7 @@ static void draw_m1911(const Xf *g)
     { Xf s2 = *g; xf_translate(&s2, v3(0, 0, 0.026f * sl)); gl_meshz(&s2, &ZP_SLIDE, false, pal); }
     { Xf h = *g; xf_translate(&h, v3(0, ZP_HAM_Y, ZP_HAM_Z)); xf_rotx(&h, 0.42f + 0.38f * sl); gl_meshz(&h, &ZP_HAM, false, pal); }
     if (gp_magvis) { Xf m = *g; xf_translate(&m, v3(0, gp_magoff, 0)); gl_meshz(&m, &ZP_MAG, false, pal); }
+    if (gp_dropVis) { Xf m = *g; xf_translate(&m, v3(-0.02f, gp_dropY, 0)); xf_rotz(&m, -0.5f); gl_meshz(&m, &ZP_MAG, false, pal); }   /* antigo caindo */
     if (g_nohands) return;
     /* maos: a direita segura a empunhadura; a esquerda apoia (e busca o carregador na recarga) */
     gl_box(g, v3(0.0f, -0.092f, 0.052f), v3(0.032f, 0.040f, 0.034f), GL, 0);
@@ -4961,7 +4965,7 @@ static void draw_m1911(const Xf *g)
 static void draw_gun(void)
 {
     g_vtx_world = g_vtx; g_vtx = 0;              /* a arma tem orcamento proprio (modelo detalhado) */
-    g_gun_show_backfaces = rl >= 0 || sS != 0 || mS != 0;
+    g_twoside = rl >= 0 || mS != 0 || sS != 0 || lvT >= 0.0f || swT >= 0 || sw > 0.001f;   /* gira muito: nao descarta costas */
     Xf g = xf_viewspace(g_zoom);
     xf_translate(&g, v3(gp_x, gp_y, gp_z));
     xf_roty(&g, gp_ry); xf_rotx(&g, gp_rx); xf_rotz(&g, gp_rz);
@@ -4991,8 +4995,7 @@ static void draw_gun(void)
         gl_box(&g, v3(0, 0.004f, 0.120f), v3(0.021f, 0.024f, 0.050f), slv, 0);
         gl_box(&g, v3(0, 0.010f, 0.200f), v3(0.025f, 0.027f, 0.060f), slv, 0);
     }
-    g_nearcull = false; g_t3buf = false;
-    g_gun_show_backfaces = false;
+    g_nearcull = false; g_t3buf = false; g_twoside = false;
 }
 
 /* ---- caixa misteriosa: armas flutuando (sem maos) e desenho da caixa ---- */

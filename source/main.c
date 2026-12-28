@@ -762,8 +762,8 @@ typedef struct { int type; V3 pos; V3 dim; float rx, rz; V3 col; int sides; bool
 typedef struct { V3 mn, mx; } Aabb;
 typedef struct { float x, z, hx, hz; } Col;
 
-#define MAX_PROPS  420
-#define MAX_COLS   64
+#define MAX_PROPS  600
+#define MAX_COLS   220
 static Prop g_props[MAX_PROPS];   static int g_nprops;
 static Aabb g_solids[MAX_PROPS];  static int g_nsolids;
 static Col  g_cols[MAX_COLS];     static int g_ncols;
@@ -856,6 +856,80 @@ static void tree(float x, float z)
 #define MB_YAW PI_F
 #define MB_SC  1.5f             /* escala da caixa misteriosa (+50%) */
 static int g_mb_light = -1; static float g_mb_k;           /* luz amarela da caixa misteriosa */
+/* ---- comodos: grade 5x5 de salas ligadas por portas (labirinto + atalhos) ---- */
+#define RM_N 5
+static const float RM_X[RM_N + 1] = { -30, -19, -7, 5, 17, 30 };
+static const float RM_Z[RM_N + 1] = { -30, -18, -6, 6, 18, 30 };
+static float g_roomX[RM_N * RM_N], g_roomZ[RM_N * RM_N];
+static void nav_build(void);
+/* parede vertical (vert=true, em x=k, de z=a0 a a1) ou horizontal (em z=k, de x=a0 a a1); porta de 2,4 m centrada em c */
+static void room_wall(bool vert, float k, float a0, float a1, bool door, float c)
+{
+    const float H = 3.2f, T = 0.15f, G = 1.2f, E = 0.13f;
+    const unsigned COL = 0x6b665c;
+    float s0 = a0 - E, s1 = a1 + E;
+    if (!door) {
+        if (vert) wall(k, (s0 + s1) * 0.5f, T, (s1 - s0) * 0.5f, H, COL);
+        else      wall((s0 + s1) * 0.5f, k, (s1 - s0) * 0.5f, T, H, COL);
+        return;
+    }
+    float g0 = c - G, g1 = c + G;
+    if (vert) {
+        wall(k, (s0 + g0) * 0.5f, T, (g0 - s0) * 0.5f, H, COL);
+        wall(k, (g1 + s1) * 0.5f, T, (s1 - g1) * 0.5f, H, COL);
+        add_box(k, 2.9f, c, T, 0.3f, G, COL, false);                        /* verga da porta */
+    } else {
+        wall((s0 + g0) * 0.5f, k, (g0 - s0) * 0.5f, T, H, COL);
+        wall((g1 + s1) * 0.5f, k, (s1 - g1) * 0.5f, T, H, COL);
+        add_box(c, 2.9f, k, G, 0.3f, T, COL, false);
+    }
+}
+static void world_rooms(void)
+{
+    bool vd[RM_N + 1][RM_N], hd[RM_N][RM_N + 1], seen[RM_N][RM_N];
+    memset(vd, 0, sizeof vd); memset(hd, 0, sizeof hd); memset(seen, 0, sizeof seen);
+    int stk[RM_N * RM_N], sp = 0;
+    stk[sp++] = 2 + 2 * RM_N; seen[2][2] = true;                            /* comeca na sala inicial */
+    while (sp > 0) {                                                        /* labirinto: toda sala fica ligada a outra */
+        int c = stk[sp - 1], ci = c % RM_N, cj = c / RM_N, dirs[4], nd = 0;
+        if (ci > 0 && !seen[ci - 1][cj]) dirs[nd++] = 0;
+        if (ci < RM_N - 1 && !seen[ci + 1][cj]) dirs[nd++] = 1;
+        if (cj > 0 && !seen[ci][cj - 1]) dirs[nd++] = 2;
+        if (cj < RM_N - 1 && !seen[ci][cj + 1]) dirs[nd++] = 3;
+        if (!nd) { sp--; continue; }
+        int d = dirs[(int)(frand() * nd) % nd], ni = ci, nj = cj;
+        if (d == 0)      { vd[ci][cj] = true; ni--; }
+        else if (d == 1) { vd[ci + 1][cj] = true; ni++; }
+        else if (d == 2) { hd[ci][cj] = true; nj--; }
+        else             { hd[ci][cj + 1] = true; nj++; }
+        seen[ni][nj] = true; stk[sp++] = nj * RM_N + ni;
+    }
+    for (int i = 1; i < RM_N; i++) for (int j = 0; j < RM_N; j++) if (!vd[i][j] && frand() < 0.35f) vd[i][j] = true;   /* atalhos */
+    for (int i = 0; i < RM_N; i++) for (int j = 1; j < RM_N; j++) if (!hd[i][j] && frand() < 0.35f) hd[i][j] = true;
+    vd[2][2] = true; vd[3][2] = true;                                       /* sala inicial: porta dos dois lados */
+    for (int i = 1; i < RM_N; i++) for (int j = 0; j < RM_N; j++) {
+        float z0 = RM_Z[j], z1 = RM_Z[j + 1];
+        room_wall(true, RM_X[i], z0, z1, vd[i][j], (z0 + z1) * 0.5f + (frand() - 0.5f) * 5.0f);
+    }
+    for (int i = 0; i < RM_N; i++) for (int j = 1; j < RM_N; j++) {
+        float x0 = RM_X[i], x1 = RM_X[i + 1];
+        room_wall(false, RM_Z[j], x0, x1, hd[i][j], (x0 + x1) * 0.5f + (frand() - 0.5f) * 5.0f);
+    }
+    for (int j = 0; j < RM_N; j++) for (int i = 0; i < RM_N; i++) {        /* centro de cada sala + caixotes nos cantos */
+        float cx = (RM_X[i] + RM_X[i + 1]) * 0.5f, cz = (RM_Z[j] + RM_Z[j + 1]) * 0.5f;
+        g_roomX[j * RM_N + i] = cx; g_roomZ[j * RM_N + i] = cz;
+        if ((i == 1 && j == 1) || (i == 2 && j == 2)) continue;             /* abrigo e sala inicial */
+        int n = frand() < 0.65f ? 1 : (frand() < 0.5f ? 0 : 2);
+        float hx = (RM_X[i + 1] - RM_X[i]) * 0.5f - 1.3f, hz = (RM_Z[j + 1] - RM_Z[j]) * 0.5f - 1.3f;
+        for (int k = 0; k < n; k++) {
+            float sx = frand() < 0.5f ? -1.0f : 1.0f, sz = frand() < 0.5f ? -1.0f : 1.0f, a = 0.45f + frand() * 0.2f;
+            float x = cx + sx * hx, z = cz + sz * hz;
+            wall(x, z, a, a, a * 2, 0x5e4025);
+            add_box(x, a, z, a + 0.012f, a * 0.5f, a + 0.012f, 0x6a4a2c, false);
+        }
+    }
+}
+
 static void world_init(void)
 {
     g_rng = 12345u;
@@ -872,29 +946,13 @@ static void world_init(void)
             else       add_box((i == 2 ? -29.9f : 29.9f), 1.8f, o, 0.1f, 1.8f, 0.5f, 0x55575a, false);
         }
     }
-    /* caixotes de madeira (x, z, meia-aresta) */
-    static const float CR[10][3] = { { -8, -6, .6f }, { -6.9f, -5.8f, .45f }, { 9, 5, .6f }, { 10.2f, 5.4f, .5f }, { -3, 14, .6f },
-                                     { 18, -3, .6f }, { 16, 14, .55f }, { -20, 6, .6f }, { 2, -8, .5f }, { -22, -22, .6f } };
-    for (int i = 0; i < 10; i++) {
-        float x = CR[i][0], z = CR[i][1], a = CR[i][2];
-        wall(x, z, a, a, a * 2, 0x5e4025);
-        add_box(x, 0.07f, z, a + 0.012f, 0.07f, a + 0.012f, 0x3a2614, false);
-        add_box(x, a * 2 - 0.07f, z, a + 0.012f, 0.07f, a + 0.012f, 0x3a2614, false);
-        add_box(x, a, z, a + 0.012f, a * 0.5f, a + 0.012f, 0x6a4a2c, false);
-    }
-    /* barreiras baixas de concreto */
-    wall(0, 12, 3, .3f, 1.1f, 0x5f6162); wall(-12, 10, .3f, 3, 1.1f, 0x5f6162);
-    wall(14, -10, 3, .3f, 1.1f, 0x5f6162); wall(20, 10, .3f, 2.5f, 1.1f, 0x5f6162);
+    /* comodos (grade de salas com portas) */
+    world_rooms();
     /* abrigo (loja de municao) */
     wall(-14, -15, 4, .2f, 2.7f, 0x5f6162); wall(-18, -12, .2f, 3, 2.7f, 0x5f6162); wall(-10, -12, .2f, 3, 2.7f, 0x5f6162);
     wall(-16.5f, -9, 1.5f, .2f, 2.7f, 0x5f6162); wall(-11.5f, -9, 1.5f, .2f, 2.7f, 0x5f6162);
     add_box(-14, 2.8f, -12, 4.4f, 0.1f, 3.3f, 0x4d4f50, true);
     add_box(-14, 2.5f, -9, 1.0f, 0.2f, 0.25f, 0x4d4f50, false);          /* verga da porta */
-    /* carro abandonado */
-    wall(8, -16, 1, 2.2f, 1.0f, 0x4a2a22);
-    add_box(8, 1.25f, -16.3f, .85f, .25f, 1, 0x3a201a, true);
-    add_box(8, 1.28f, -15.3f, .8f, .2f, .04f, 0x10151c, false);           /* para-brisa */
-    for (int i = 0; i < 4; i++) add_box(8 + ((i & 1) ? 1.02f : -1.02f), 0.28f, -16 + ((i & 2) ? 1.4f : -1.4f), 0.1f, 0.28f, 0.28f, 0x0e0e0f, false);
     /* terminal verde do abrigo */
     add_box(-14, 0.5f, -14.4f, .9f, .5f, .45f, 0x0c2a12, true);
     add_col(-14, -14.4f, .9f, .45f);
@@ -902,8 +960,8 @@ static void world_init(void)
     add_box(-14, 1.7f, -14.86f, .75f, .22f, .03f, 0x2a1d12, false);        /* placa onde fica a M1887 na parede */
     add_light(SHOP_X, 2.0f, SHOP_Z - 1.0f, v3(0.2f, 1.0f, 0.4f), 0.55f, 9.0f);
     /* postes, barris, arvores */
-    lamp(-20, 18); lamp(18, -20); lamp(22, 20);
-    barrel(5, -3); barrel(-17, 22); barrel(25, -1);
+    lamp(-22, 22); lamp(18, -20); lamp(22, 20);
+    barrel(3.5f, -3); barrel(-17, 22); barrel(25, -1);
     for (int i = 0; i < 14; i++) {
         float a = (float)i / 14 * TAU_F + frand() * 0.3f, r = 36.0f + frand() * 8.0f;
         tree(cosf(a) * r, sinf(a) * r);
@@ -912,6 +970,7 @@ static void world_init(void)
     add_col(MB_X, MB_Z, 0.62f * MB_SC, 0.30f * MB_SC);
     add_solid(v3(MB_X - 0.6f * MB_SC, 0.0f, MB_Z - 0.29f * MB_SC), v3(MB_X + 0.6f * MB_SC, 0.52f * MB_SC, MB_Z + 0.29f * MB_SC));
     g_mb_light = g_npl; add_light(MB_X, 1.8f, MB_Z, v3(1.0f, 0.78f, 0.22f), 1.0f, 11.0f);
+    nav_build();
     /* luz do clarao do tiro (sempre a ultima) */
     g_light_flash = g_npl;
     add_light(0, 0, 0, v3(1.0f, 0.63f, 0.25f), 1.8f, 9.0f);
@@ -1224,7 +1283,7 @@ typedef struct {
     bool sev[PT_COUNT];
     float ld[PT_COUNT];
     int st, id;
-    V3 pos; float yaw, hp, ph, rise, flinch, atkT, dieT, stuck, side, sideT, t0, sp, crawlK, hw, tw, scale, burn;
+    V3 pos; float yaw, hp, ph, rise, flinch, atkT, dieT, stuck, side, sideT, t0, sp, crawlK, hw, tw, scale, burn, navT, nx, nz;
     V3 skin, shirt, pants;
     ZPose q;
     PartBox pb[PB_MAX]; int npb;
@@ -1937,6 +1996,116 @@ static void zombie_hit(Zombie *z, int part, V3 pt, float scale, bool quiet)
     } else if (!quiet) add_pts(10);
 }
 
+/* ---- navegacao: campo de distancia (BFS) a partir do jogador; sem linha de visao o zumbi segue por ele
+        e contorna as paredes pelas portas ---- */
+#define NAV_N 60
+static unsigned char g_navB[NAV_N * NAV_N];
+static short g_navD[NAV_N * NAV_N];
+static int g_navQ[NAV_N * NAV_N];
+static float g_navT;
+static bool nav_blk(int ix, int iz) { return ix < 0 || iz < 0 || ix >= NAV_N || iz >= NAV_N || g_navB[iz * NAV_N + ix]; }
+static bool nav_open(float x, float z) { return !nav_blk((int)floorf(x + 30.0f), (int)floorf(z + 30.0f)); }
+static void nav_build(void)
+{
+    for (int iz = 0; iz < NAV_N; iz++) for (int ix = 0; ix < NAV_N; ix++) {
+        float cx = -30.0f + ix + 0.5f, cz = -30.0f + iz + 0.5f;
+        unsigned char b = 0;
+        for (int i = 0; i < g_ncols; i++) {
+            const Col *c = &g_cols[i];
+            if (fabsf(cx - c->x) < c->hx + 0.45f && fabsf(cz - c->z) < c->hz + 0.45f) { b = 1; break; }
+        }
+        g_navB[iz * NAV_N + ix] = b;
+        g_navD[iz * NAV_N + ix] = -1;
+    }
+}
+static void nav_flow(void)
+{
+    int sx = (int)floorf(P.x + 30.0f), sz = (int)floorf(P.z + 30.0f);
+    if (sx < 0) sx = 0;
+    if (sx >= NAV_N) sx = NAV_N - 1;
+    if (sz < 0) sz = 0;
+    if (sz >= NAV_N) sz = NAV_N - 1;
+    if (g_navB[sz * NAV_N + sx]) {                       /* jogador colado na parede: usa a celula livre mais proxima */
+        int bx = -1, bz = -1;
+        for (int dz = -1; dz <= 1 && bx < 0; dz++) for (int dx = -1; dx <= 1; dx++)
+            if (!nav_blk(sx + dx, sz + dz)) { bx = sx + dx; bz = sz + dz; break; }
+        if (bx < 0) return;
+        sx = bx; sz = bz;
+    }
+    for (int i = 0; i < NAV_N * NAV_N; i++) g_navD[i] = -1;
+    int qh = 0, qt = 0;
+    g_navQ[qt++] = sz * NAV_N + sx; g_navD[sz * NAV_N + sx] = 0;
+    while (qh < qt) {
+        int c = g_navQ[qh++], cx = c % NAV_N, cz = c / NAV_N;
+        for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+            if (!dx && !dz) continue;
+            int ax = cx + dx, az = cz + dz;
+            if (nav_blk(ax, az) || g_navD[az * NAV_N + ax] >= 0) continue;
+            if (dx && dz && (nav_blk(cx + dx, cz) || nav_blk(cx, cz + dz))) continue;
+            g_navD[az * NAV_N + ax] = g_navD[c] + 1;
+            g_navQ[qt++] = az * NAV_N + ax;
+        }
+    }
+}
+/* o segmento (x0,z0)-(x1,z1) com folga r passa livre pelas paredes? */
+static bool los_clear(float x0, float z0, float x1, float z1, float r)
+{
+    float dx = x1 - x0, dz = z1 - z0;
+    for (int i = 0; i < g_ncols; i++) {
+        const Col *c = &g_cols[i];
+        float mnx = c->x - c->hx - r, mxx = c->x + c->hx + r, mnz = c->z - c->hz - r, mxz = c->z + c->hz + r;
+        float t0 = 0.0f, t1 = 1.0f;
+        if (fabsf(dx) < 1e-6f) { if (x0 < mnx || x0 > mxx) continue; }
+        else {
+            float a = (mnx - x0) / dx, b = (mxx - x0) / dx;
+            if (a > b) { float t = a; a = b; b = t; }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+            if (t0 > t1) continue;
+        }
+        if (fabsf(dz) < 1e-6f) { if (z0 < mnz || z0 > mxz) continue; }
+        else {
+            float a = (mnz - z0) / dz, b = (mxz - z0) / dz;
+            if (a > b) { float t = a; a = b; b = t; }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+            if (t0 > t1) continue;
+        }
+        return false;
+    }
+    return true;
+}
+/* proximo ponto de passagem: desce o campo de distancia ate 8 celulas, parando na ultima visivel */
+static bool nav_next(float x, float z, float *tx, float *tz)
+{
+    int cx = (int)floorf(x + 30.0f), cz = (int)floorf(z + 30.0f);
+    if (cx < 0) cx = 0;
+    if (cx >= NAV_N) cx = NAV_N - 1;
+    if (cz < 0) cz = 0;
+    if (cz >= NAV_N) cz = NAV_N - 1;
+    int cur = g_navD[cz * NAV_N + cx];
+    bool have = false; float bx = 0, bz = 0;
+    for (int step = 0; step < 8; step++) {
+        int bd = cur < 0 ? 32767 : cur, nx = -1, nz = -1;
+        for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+            if (!dx && !dz) continue;
+            int ax = cx + dx, az = cz + dz;
+            if (nav_blk(ax, az)) continue;
+            if (dx && dz && (nav_blk(cx + dx, cz) || nav_blk(cx, cz + dz))) continue;
+            int d = g_navD[az * NAV_N + ax];
+            if (d >= 0 && d < bd) { bd = d; nx = ax; nz = az; }
+        }
+        if (nx < 0) break;
+        cx = nx; cz = nz; cur = bd;
+        float wx = -30.0f + cx + 0.5f, wz = -30.0f + cz + 0.5f;
+        if (step == 0 || los_clear(x, z, wx, wz, 0.3f)) { bx = wx; bz = wz; have = true; } else break;
+        if (cur == 0) break;
+    }
+    if (!have) return false;
+    *tx = bx; *tz = bz;
+    return true;
+}
+
 static void zombie_spawn(void)
 {
     Zombie *z = NULL;
@@ -1954,12 +2123,14 @@ static void zombie_spawn(void)
     z->shirt = hex3(0x382E22);                     /* marrom: torso */
     z->pants = hex3(0x382E22);                     /* marrom: pernas */
     z->scale = 0.83f + frand() * 0.04f;            /* altura 1.49-1.56 m (olhos do jogador: 1.50 m) */
-    float bd2 = -1; V3 best = v3(0, 0, 0);
-    for (int i = 0; i < 6; i++) {
-        float a = frand() * TAU_F;
-        float x = clampf(cosf(a) * 40.0f, -27, 27), zz = clampf(sinf(a) * 40.0f, -27, 27);
+    float bd2 = -1; V3 best = v3(g_roomX[0], 0, g_roomZ[0]);
+    for (int i = 0; i < 10; i++) {                                           /* nasce dentro de uma sala longe do jogador */
+        int r = (int)(frand() * (RM_N * RM_N)) % (RM_N * RM_N);
+        if (r == 1 + 1 * RM_N) continue;                                     /* nunca dentro do abrigo */
+        float x = g_roomX[r] + (frand() - 0.5f) * 3.0f, zz = g_roomZ[r] + (frand() - 0.5f) * 3.0f;
+        if (!nav_open(x, zz)) continue;
         float d = hypotf(x - P.x, zz - P.z);
-        if (d > bd2 && (d > 14.0f || i == 5)) { bd2 = d; best = v3(x, 0, zz); }
+        if (d > bd2 && (d > 14.0f || i >= 8)) { bd2 = d; best = v3(x, 0, zz); }
     }
     z->pos = v3(best.x, -1.5f, best.z);
     z->yaw = atan2f(P.x - best.x, P.z - best.z);
@@ -2035,9 +2206,20 @@ static void zombie_update(Zombie *z, float dt)
         z->pos.y = -1.5f * (1.0f - r * r);
         if (z->rise >= 1.0f) { z->pos.y = 0; z->st = ZS_WALK; }
     } else {
-        float df = wrap_pi(atan2f(dx, dz) - z->yaw);
+        bool sight = los_clear(z->pos.x, z->pos.z, P.x, P.z, 0.28f);
+        float tdx = dx, tdz = dz;
+        if (!sight) {                                                         /* parede no caminho: segue o campo de navegacao */
+            z->navT -= dt;
+            if (z->navT <= 0) {
+                z->navT = 0.2f;
+                float wx, wz;
+                if (nav_next(z->pos.x, z->pos.z, &wx, &wz)) { z->nx = wx; z->nz = wz; } else { z->nx = P.x; z->nz = P.z; }
+            }
+            tdx = z->nx - z->pos.x; tdz = z->nz - z->pos.z;
+        }
+        float df = wrap_pi(atan2f(tdx, tdz) - z->yaw);
         z->yaw += df * minf_(1.0f, dt * (z->crawl ? 2.0f : 3.0f));
-        if (d < 1.15f || (z->st == ZS_ATK && d < 1.4f)) {
+        if ((d < 1.15f || (z->st == ZS_ATK && d < 1.4f)) && sight) {
             z->st = ZS_ATK;
             z->atkT += dt / (z->crawl ? 1.4f : 1.1f);
             if (z->atkT >= 0.55f && !z->hitDone) { z->hitDone = true; if (z->burn > 0.0f) {} else if (d < 1.7f) player_hurt(z->crawl ? 15.0f : 22.0f); }
@@ -2930,7 +3112,7 @@ static float g_cyaw, g_cpitch, g_croll, g_zoom = 1.0f;
 static void game_reset(void)
 {
     memset(g_z, 0, sizeof g_z); memset(g_fx, 0, sizeof g_fx);
-    P.x = 0; P.z = 6; P.yaw = 0; P.pitch = 0; P.hp = 100; P.hurtT = 0; P.pts = 500; g_peakPts = 500; P.bob = 0;
+    P.x = -1.0f; P.z = -0.5f; P.yaw = 0; g_navT = 0; P.pitch = 0; P.hp = 100; P.hurtT = 0; P.pts = 500; g_peakPts = 500; P.bob = 0;
     powerup_reset(); memset(g_gib, 0, sizeof g_gib); mystery_reset();
     g_wave = 0; g_toSpawn = 0; g_brk = 3.0f; g_kills = 0; g_spawnT = 0; g_shake = 0; g_hurtV = 0; g_hitmark = 0; g_msgT = 0; g_survT = 0; g_ptsLast = -1; g_ptsDelta = 0; g_ptsDeltaT = -99.0f;
     g_round_banner_num = 0; g_round_banner_t = 999.0f;
@@ -3191,6 +3373,7 @@ static void update_play(float dt, const Input *in)
             SFX(SND_ROUND, 1.0f); /* aviso sonoro ao iniciar nova rodada */
         }
     }
+    g_navT -= dt; if (g_navT <= 0) { g_navT = 0.25f; nav_flow(); }
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_update(&g_z[i], dt);
     zombies_collect();
     powerup_update(dt); gib_update(dt); mystery_update(dt);

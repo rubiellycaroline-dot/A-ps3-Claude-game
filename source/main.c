@@ -48,7 +48,7 @@
 #define SCR_W              848.0f /* espaco 2D do tiny3d_Project2D() */
 #define SCR_H              512.0f
 #define VTX_BUDGET         22000  /* limite de vertices 3D por quadro (buffer de 1 MB) */
-#define FAR_DIST           62.0f  /* distancia maxima de desenho (a neblina ja apagou) */
+#define FAR_DIST           15.0f  /* distancia maxima de desenho: a partir de 15 m a nevoa e total, entao nada 3D e desenhado (so o brilho dos olhos) */
 
 #define LOOK_INVERT_Y      0      /* 1 = eixo Y invertido na mira */
 #define HEADSHOT_MULT      2.0f   /* headshot = 2x dano */
@@ -381,6 +381,16 @@ static const V3 HEMI_GND = { 0.06f, 0.055f, 0.05f };
 static const V3 FOG_COL = { 0.16f, 0.17f, 0.185f };
 #define FOG_CLEAR 0xff292b2fu
 #define FOG_DENS  0.040f
+/* NEVOA POR DISTANCIA: 0 ate 6 m; de 6 a 10 m sobe ate ~62%; de 10 a 15 m e forte; a partir de 15 m e total
+   (so o brilho dos olhos dos zumbis aparece) */
+static float fog_at(float d)
+{
+    if (d <= 6.0f) return 0.0f;
+    if (d >= 15.0f) return 1.0f;
+    if (d <= 10.0f) { float t = (d - 6.0f) / 4.0f; return 0.62f * t * t * (3.0f - 2.0f * t); }
+    float t = (d - 10.0f) / 5.0f;
+    return 0.62f + 0.38f * t * t * (3.0f - 2.0f * t);
+}
 static float fog_dens(void) { static float lt = -1.0e9f, v = 0.0f; if (g_tt != lt) { lt = g_tt; v = FOG_DENS * (1.0f + 0.10f * sinf(g_tt * 0.35f)); } return v; }   /* em cache: g_tt so muda 1x por quadro */   /* a nevoa "respira" devagar */
 #define PL_GAIN   2.6f
 #define SPOT_COS_OUT 0.886f                /* cos(27.5 graus) */
@@ -420,8 +430,7 @@ static V3 shade_world(V3 p, V3 n, V3 base)
     V3 c = vmulv(base, L);
     {
         float dist = vlen(vsub(p, g_cam));
-        float q = fog_dens() * dist, q2 = q * q;
-        float f = q2 < 0.002f ? q2 : (q2 > 9.0f ? 1.0f : 1.0f - expf(-q2));   /* = 1-exp(-q2), sem o expf nos extremos */
+        float f = fog_at(dist);
         c = vlerp(c, FOG_COL, f);
     }
     return c;
@@ -467,9 +476,40 @@ static bool g_t3buf;
 static int g_t3type, g_t3n;
 static T3V g_t3v[8192];
 static void t3_mv(const Xf *x) { g_cx = x; tiny3d_SetMatrixModelView((MATRIX *)&x->m); }
+/* ---- LOD generico: a partir de LOD_DIST os modelos perdem LOD_DROP dos poligonos, sem precisar de modelos
+        separados. Quem desenha so chama wclip_set() (ja existente), que mede a distancia; o corte e feito aqui:
+          - malhas e lotes grandes (zumbis, armas, icosferas, prismas): somem os poligonos de MENOR area do lote
+          - cilindros e aneis: ficam com 25% menos lados (a peca continua fechada, sem buraco)
+          - caixas e lotes com menos de LOD_MIN_POLY poligonos nao sao tocados
+        Ajuste LOD_DIST / LOD_DROP / LOD_MIN_POLY aqui. g_vtx desconta o que foi cortado (sobra orcamento). ---- */
+#define LOD_DIST      12.0f
+#define LOD_DROP      0.25f
+#define LOD_MIN_POLY  8
+#define LOD_MAXP      4096
+static bool g_lod;                       /* objeto atual (so de mundo) esta alem de LOD_DIST */
+static float g_lodKey[LOD_MAXP], g_lodSrt[LOD_MAXP];
+static int lod_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : (x > y ? 1 : 0); }
+static int lod_sides(int sides) { int n = (int)(sides * (1.0f - LOD_DROP) + 0.5f); return n < 3 ? 3 : n; }
+/* skip[i] = 1 nos LOD_DROP menores (por area); devolve quantos. O desempate e pseudo-aleatorio para nao cortar vizinhos juntos */
+static int lod_pick(const float *area, int n, unsigned char *skip)
+{
+    int k = (int)(n * LOD_DROP);
+    if (n < LOD_MIN_POLY || k < 1 || n > LOD_MAXP) return 0;
+    for (int i = 0; i < n; i++) {
+        g_lodKey[i] = area[i] * (1.0f + 0.002f * (float)(((unsigned)i * 2654435761u) >> 24) / 255.0f);
+        g_lodSrt[i] = g_lodKey[i];
+    }
+    qsort(g_lodSrt, n, sizeof(float), lod_cmp);
+    float thr = g_lodSrt[k - 1];
+    int cnt = 0;
+    for (int i = 0; i < n; i++) { skip[i] = (cnt < k && g_lodKey[i] <= thr) ? 1 : 0; cnt += skip[i]; }
+    return cnt;
+}
+static bool g_t3clip;         /* o lote precisa de recorte (near/bordas) */
 static void t3_begin(type_polygon t)
 {
-    g_t3buf = (g_wclip || (g_nearcull && g_cx && g_cx->vs)) && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
+    g_t3clip = g_wclip || (g_nearcull && g_cx && g_cx->vs);
+    g_t3buf = (g_t3clip || g_lod) && (t == TINY3D_QUADS || t == TINY3D_TRIANGLES);
     if (g_t3buf) { g_t3type = (int)t; g_t3n = 0; } else tiny3d_SetPolygon(t);
 }
 static inline void vtx(float x, float y, float z, unsigned rgba)
@@ -530,6 +570,34 @@ static int t3_end(void)
     g_t3buf = false;
     const bool vs = g_cx->vs;
     const int per = g_t3type == (int)TINY3D_QUADS ? 4 : 3;
+    const int npoly = g_t3n / per;
+    static float lar[LOD_MAXP];
+    static unsigned char lsk[LOD_MAXP];
+    int dropped = 0;
+    if (g_lod && npoly >= LOD_MIN_POLY && npoly <= LOD_MAXP) {
+        for (int p = 0; p < npoly; p++) {                                  /* area (no espaco do objeto) de cada poligono */
+            const T3V *a = &g_t3v[p * per];
+            V3 d1 = v3(a[2].x - a[0].x, a[2].y - a[0].y, a[2].z - a[0].z);
+            V3 d2 = per == 4 ? v3(a[3].x - a[1].x, a[3].y - a[1].y, a[3].z - a[1].z) : v3(a[1].x - a[0].x, a[1].y - a[0].y, a[1].z - a[0].z);
+            lar[p] = vlen(vcross(d1, d2));
+        }
+        dropped = lod_pick(lar, npoly, lsk);
+        g_vtx -= dropped * per;
+    }
+    if (!g_t3clip) {                                                       /* so LOD: passa direto, sem recortar */
+        bool open = false;
+        for (int p = 0; p < npoly; p++) {
+            if (dropped && lsk[p]) continue;
+            if (!open) { tiny3d_SetPolygon((type_polygon)g_t3type); open = true; }
+            for (int k = 0; k < per; k++) {
+                const T3V *v = &g_t3v[p * per + k];
+                tiny3d_VertexPos(v->x, v->y, v->z); tiny3d_VertexColor(v->c);
+            }
+        }
+        if (open) tiny3d_End();
+        g_t3n = 0;
+        return 0;
+    }
     const int np = vs ? 1 : 5;                      /* arma: so o near; mundo: near + 4 bordas */
     const float nd = vs ? NEAR_D : WNEAR_D;
     V3 rt = vcross(g_fwd, v3(0, 1, 0));
@@ -537,6 +605,7 @@ static int t3_end(void)
     V3 up = vcross(rt, g_fwd);
     bool open = false;
     for (int i = 0; i + per <= g_t3n; i += per) {
+        if (dropped && lsk[i / per]) continue;
         T3V in[4], out[12];
         for (int k = 0; k < per; k++) { in[k] = g_t3v[i + k]; t3_cs(&in[k], rt, up); }
         int m = t3_clip(in, per, out, np, nd);
@@ -556,18 +625,20 @@ static int t3_end(void)
    (vertices atras/colados na camera esticam o poligono no RSX) */
 static void wclip_set(const Xf *x, V3 wc, float rad)
 {
-    g_wclip = false;
+    g_wclip = g_lod = false;
     if (x->vs) return;
+    g_lod = vlen(vsub(wc, g_cam)) > LOD_DIST;           /* LOD: alem de 12 m perde 25% dos poligonos */
     float dz = vdot(vsub(wc, g_cam), g_fwd);
     g_wclip = (dz - rad < 1.0f) || rad > 1.5f;
 }
 
 /* retorna false se o objeto esta atras da camera / longe demais */
+static bool g_nofar;           /* true: ignora o corte por distancia (brilho dos olhos, power-ups) */
 static bool cull_ok(const Xf *x, V3 wc, float rad)
 {
     if (x->vs) return !g_nearcull || (-wc.z + rad) >= NEAR_D;   /* so descarta se estiver totalmente atras */
     V3 d = vsub(wc, g_cam);
-    float lim = FAR_DIST + rad;
+    float lim = (g_nofar ? 1.0e9f : FAR_DIST) + rad;
     if (vdot(d, d) > lim * lim) return false;
     if (vdot(d, g_fwd) < -rad) return false;
     return true;
@@ -602,7 +673,7 @@ static void gl_box(const Xf *x, V3 c, V3 h, V3 base, int mode)
             vtx(c.x + FV[f][k][0] * h.x, c.y + FV[f][k][1] * h.y, c.z + FV[f][k][2] * h.z, col[f]);
     }
     t3_end();
-    g_wclip = false;
+    g_wclip = g_lod = false;
     g_vtx += nv * 4;
 }
 
@@ -623,8 +694,10 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
     if (g_vtx > VTX_BUDGET) return;
     if (sides > MAX_SIDES) sides = MAX_SIDES;
     if (sides < 3) sides = 3;
-    cyl_tab(sides);
     V3 wc = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
+    bool lodSides = !x->vs && sides > 5 && vlen(vsub(wc, g_cam)) > LOD_DIST;
+    if (lodSides) sides = lod_sides(sides);                 /* LOD: 25% menos lados */
+    cyl_tab(sides);
     float rr = sqrtf(maxf_(rt, rb) * maxf_(rt, rb) + h * h * 0.25f) * x->s;
     if (!cull_ok(x, wc, rr)) return;
     V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
@@ -653,6 +726,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
     }
     if (!nv && !vtop && !vbot) return;
     wclip_set(x, wc, rr);
+    if (lodSides) g_lod = false;                            /* ja reduzido: nao corta de novo */
     t3_mv(x);
     if (nv) {
         t3_begin(TINY3D_QUADS);
@@ -686,7 +760,7 @@ static void gl_cyl(const Xf *x, V3 c, float rt, float rb, float h, V3 base, int 
         }
         t3_end();
     }
-    g_wclip = false;
+    g_wclip = g_lod = false;
 }
 
 /* cilindro deitado ao longo de Z (canos das armas) */
@@ -1027,7 +1101,7 @@ static void draw_ground(MATRIX view)
         }
     batch_close();
     /* terreno externo, escuro */
-    unsigned oc = pack_rgba(vmul(FOG_COL, 0.9f), 1.0f);
+    unsigned oc = pack_rgba(FOG_COL, 1.0f);
     for (int i = -20; i < 20; i++)
         for (int j = -20; j < 20; j++) {
             float x0 = i * 10.0f, z0 = j * 10.0f;
@@ -1793,7 +1867,7 @@ static void gl_meshz(const Xf *x, const ZMesh *m, bool mir, const V3 *pal)
         nv += 3;
     }
     t3_end();
-    g_wclip = false;
+    g_wclip = g_lod = false;
     g_vtx += nv;
 }
 
@@ -2115,7 +2189,7 @@ static void gl_disc(const Xf *x, V3 c, float r, V3 col, float a0, float a1, int 
         vtx(c.x + cosf(t1) * r, c.y + sinf(t1) * r, c.z, c1);
     }
     t3_end();
-    g_wclip = false;
+    g_wclip = g_lod = false;
     g_vtx += sides * 3;
 }
 /* brilhos dos olhos ficam numa fila e sao desenhados depois de todos os zumbis (alfa nao escreve por cima de outros) */
@@ -2131,6 +2205,31 @@ static void zpart(Zombie *z, const Xf *x, bool draw, int id, V3 c, V3 h, V3 col)
     b->r = x->r; b->p = x->p; b->s = x->s; b->c = c; b->h = h; b->id = id;
 }
 
+/* zumbi a mais de 15 m: nenhum modelo, so o brilho dos olhos (e so se ele estiver virado para o jogador) */
+static void zombie_eyes_far(Zombie *z, Xf root, float dz0)
+{
+    if (z->dead || z->headGone || dz0 > 70.0f || g_neg >= NEG_MAX - 3) return;
+    float tx = g_cam.x - z->pos.x, tz = g_cam.z - z->pos.z, tl = hypotf(tx, tz);
+    if (tl < 0.01f) return;
+    float k = (sinf(z->yaw) * tx + cosf(z->yaw) * tz) / tl;   /* >0: de frente para o jogador */
+    if (k < 0.08f) return;
+    float vis = smooth01(clampf(k * 2.5f, 0.0f, 1.0f));
+    const ZPose *q = &z->q;
+    Xf hd = root;
+    xf_translate(&hd, z->pos); xf_roty(&hd, z->yaw); xf_scale(&hd, z->scale);
+    xf_translate(&hd, v3(0, q->bd_py, q->bd_pz)); xf_rotx(&hd, q->bd_rx);
+    xf_translate(&hd, v3(0, q->hips_y + 0.88f, 0));            /* centro da cabeca (de longe os giros do pescoco nao importam) */
+    float gs = (z->sp > 2.2f ? 1.25f : 1.0f) * (1.0f + clampf((dz0 - 15.0f) / 25.0f, 0.0f, 1.2f));   /* quanto mais longe, maior o brilho */
+    V3 ec = vlerp(hex3(0xffd23a), v3(1.0f, 1.0f, 0.62f), 0.6f), hc = vlerp(hex3(0xffc21a), v3(1.0f, 0.98f, 0.55f), 0.5f);
+    g_nofar = true;
+    for (int e = -1; e <= 1; e += 2) {
+        gl_disc(&hd, v3(e * 0.0866f, 0.048f, 0.2135f), 0.04f * gs, ec, vis, vis, 8);
+        g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.0866f, 0.048f, 0.2145f), 0.078f * 2.6f * gs, hc, 1.0f * vis };
+        g_eg[g_neg++] = (EyeGlow){ hd, v3(e * 0.0866f, 0.048f, 0.2145f), 0.165f * 2.8f * gs, hc, 0.52f * vis };
+    }
+    g_nofar = false;
+}
+
 static void zombie_walk(Zombie *z, Xf root, bool draw)
 {
     const ZPose *q = &z->q;
@@ -2143,6 +2242,7 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
     const V3 eye = hex3(0xffd23a);
     const V3 pal[5] = { skin, shirt, pants, hex3(0x8e1f1f), hex3(0xd6ccb0) };
     float dz0 = draw ? hypotf(z->pos.x - g_cam.x, z->pos.z - g_cam.z) : 1.0e9f;
+    if (draw && dz0 > FAR_DIST) { zombie_eyes_far(z, root, dz0); return; }          /* longe: so o brilho dos olhos */
     bool lod = draw && z->lodNear;                           /* perto: cabeca, olhos e costelas detalhados */
     bool box = draw && z->lodBox;                            /* emergencia (orcamento estourado): caixas */
     if (!draw) z->npb = 0;                 /* so a coleta (nao o desenho) refaz as caixas */
@@ -2178,7 +2278,7 @@ static void zombie_walk(Zombie *z, Xf root, bool draw)
                 gl_cyl(&hd, v3(0, -0.18f, 0), 0.2054f, 0.1377f, 0.06f, skin, 12, true, 0);
             }
             /* olhos: quanto mais dentro da nevoa, maior e mais forte o brilho (facilita ver de longe) */
-            float qf = fog_dens() * dz0, fb = 1.0f - expf(-qf * qf);
+            float fb = fog_at(dz0);
             V3 ec = vlerp(eye, v3(1.0f, 1.0f, 0.62f), fb * 0.6f);
             if (z->dead) ec = vmul(ec, 0.3f);
             bool run = z->sp > 2.2f;
@@ -2270,7 +2370,9 @@ static void zombies_draw(MATRIX view)
     g_neg = 0;
     zombies_lod();
     for (int i = 0; i < MAX_Z; i++) if (g_z[i].used) zombie_walk(&g_z[i], root, true);
+    g_nofar = true;                                          /* os brilhos dos olhos aparecem mesmo a mais de 15 m */
     for (int i = 0; i < g_neg; i++) gl_disc(&g_eg[i].x, g_eg[i].c, g_eg[i].r, g_eg[i].col, g_eg[i].a0, 0.0f, 10);
+    g_nofar = false;
     g_neg = 0;
 }
 
@@ -2330,8 +2432,8 @@ static void draw_shadows(MATRIX view)
         const Zombie *z = &g_z[i];
         if (!z->used || g_vtx > VTX_BUDGET) continue;
         float ddx = z->pos.x - g_cam.x, ddz = z->pos.z - g_cam.z, d = sqrtf(ddx * ddx + ddz * ddz);
-        if (d > 45.0f) continue;
-        float fade = clampf((45.0f - d) / 15.0f, 0.0f, 1.0f);
+        if (d > FAR_DIST) continue;
+        float fade = clampf((FAR_DIST - d) / 5.0f, 0.0f, 1.0f);
         float grow = clampf(1.0f + z->pos.y / 1.5f, 0.0f, 1.0f);      /* cresce enquanto o zumbi sai do chao */
         if (z->dead) {                                                 /* corpo deitado: mancha larga, sem sombra longa */
             shadow_quad(z->pos.x, z->pos.z, ux, uz, 0.95f * z->scale, 0.55f * z->scale, 0.55f * fade * (z->dieT > 6.0f ? clampf(1.0f - (z->dieT - 6.0f) / 3.0f, 0, 1) : 1.0f));
@@ -3084,12 +3186,13 @@ static void gl_icon3d(const Xf *x, const Icon2D *ic, float size, V3 col)
     t3_begin(TINY3D_TRIANGLES);
     for (int i = 0; i < ic->nt * 3; i++) vtx(ic->p[ic->t[i]][0] * size, ic->p[ic->t[i]][1] * size, 0.0f, c);
     t3_end();
-    g_wclip = false;
+    g_wclip = g_lod = false;
     g_vtx += ic->nt * 3;
 }
 
 static void powerup_draw(MATRIX view)
 {
+    g_nofar = true;                                          /* power-ups aparecem mesmo a mais de 15 m */
     static const V3 pc[PU_COUNT] = { { 0.23f, 0.55f, 1.0f }, { 0.88f, 0.16f, 0.16f }, { 0.96f, 0.77f, 0.09f }, { 0.71f, 1.0f, 0.16f } };
     for (int i = 0; i < MAX_PU; i++) {
         const PowerUp *u = &g_pu[i];
@@ -3115,6 +3218,7 @@ static void powerup_draw(MATRIX view)
         gl_box(&d, v3(0, 0, 0), v3(0.14f, 0.14f, 0.14f), c, 1);
         gl_box(&d, v3(0, 0, 0), v3(0.078f, 0.078f, 0.078f), v3(1.0f, 1.0f, 1.0f), 1);
     }
+    g_nofar = false;
 }
 
 static void update_play(float dt, const Input *in)
@@ -3382,7 +3486,7 @@ static void gl_prism(const Xf *x, const float (*pt)[2], int n, float dep, float 
         t3_end();
         g_vtx += nt * 3;
     }
-    g_wclip = false;
+    g_wclip = g_lod = false;
 }
 
 /* anel (toro achatado) no plano XY do quadro, eixo Z: raio R, meia-largura t */
@@ -3390,6 +3494,8 @@ static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
 {
     if (sides > 16) sides = 16;
     V3 wc = vadd(x->p, r3_app(&x->r, vmul(c, x->s)));
+    bool lodSides = !x->vs && sides > 5 && vlen(vsub(wc, g_cam)) > LOD_DIST;
+    if (lodSides) sides = lod_sides(sides);                 /* LOD: 25% menos lados */
     if (!cull_ok(x, wc, (R + t) * x->s)) return;
     V3 eye = x->vs ? v3(0, 0, 0) : g_cam;
     V3 nw = r3_app(&x->r, v3(0, 0, 1));
@@ -3397,6 +3503,7 @@ static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
     V3 nn = vmul(nw, sgn);
     unsigned col = pack_rgba(x->vs ? shade_view(nn, base) : shade_world(wc, nn, base), 1.0f);
     wclip_set(x, wc, (R + t) * x->s);
+    if (lodSides) g_lod = false;
     t3_mv(x);
     t3_begin(TINY3D_QUADS);
     for (int i = 0; i < sides; i++) {
@@ -3407,7 +3514,7 @@ static void gl_ring(const Xf *x, V3 c, float R, float t, V3 base, int sides)
         vtx(c.x + c1 * (R + t), c.y + s1 * (R + t), zz, col); vtx(c.x + c1 * (R - t), c.y + s1 * (R - t), zz, col);
     }
     t3_end();
-    g_wclip = false;
+    g_wclip = g_lod = false;
     g_vtx += sides * 4;
 }
 
@@ -3535,8 +3642,19 @@ static void tm_draw(const Xf *x, const float *vt, int first, int n, int tex)
 {
     if (n <= 0) return;
     t3_mv(x);
-    bool open = false;
+    bool open = false, lod = false;
+    static float tmA[LOD_MAXP];
+    static unsigned char tmS[LOD_MAXP];
+    if (!x->vs && n >= LOD_MIN_POLY && n <= LOD_MAXP && vlen(vsub(x->p, g_cam)) > LOD_DIST) {   /* LOD: alem de 12 m corta os menores */
+        for (int i = 0; i < n; i++) {
+            const float *q = vt + (size_t)(first + i) * 24;
+            V3 e1 = v3(q[8] - q[0], q[9] - q[1], q[10] - q[2]), e2 = v3(q[16] - q[0], q[17] - q[1], q[18] - q[2]);
+            tmA[i] = vlen(vcross(e1, e2));
+        }
+        lod = lod_pick(tmA, n, tmS) > 0;
+    }
     for (int t = first; t < first + n; t++) {
+        if (lod && tmS[t - first]) continue;
         const float *f = vt + (size_t)t * 24;
         V3 pw[3];
         for (int k = 0; k < 3; k++) pw[k] = vadd(x->p, r3_app(&x->r, vmul(v3(f[k * 8], f[k * 8 + 1], f[k * 8 + 2]), x->s)));
@@ -5196,7 +5314,7 @@ static void gl_beam(const Xf *x, float h, float r0, float r1, V3 col, float a)
     t3_begin(TINY3D_QUADS);
     vtx(-r0, 0, 0, cb); vtx(r0, 0, 0, cb); vtx(r1, h, 0, ct); vtx(-r1, h, 0, ct);
     t3_end();
-    g_wclip = false; g_vtx += 4;
+    g_wclip = g_lod = false; g_vtx += 4;
 }
 static void mystery_draw(MATRIX view)
 {

@@ -2560,7 +2560,7 @@ static void do_reload(void)
         if (rl < 0 && g_w[4].mag < 8 && g_w[4].res > 0) { tac = g_w[4].mag > 0; rlD = tac ? 2.2f : 2.8f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.8f, 0, TAG_CLIP); }
     } else if (W == 5) {
         if (rl < 0 && g_w[5].mag < 6 && g_w[5].res > 0) {
-            tac = g_w[5].mag > 0; rlD = 4.0f; rl = 0; snd_stop_tag(TAG_CLIP);
+            tac = g_w[5].mag > 0; rlD = 3.4f; rl = 0; snd_stop_tag(TAG_CLIP);
             rvFinal = g_w[5].mag + (int)minf_((float)(6 - g_w[5].mag), (float)g_w[5].res);
         }
     } else if (W == 2 && mS == 0 && lvT < 0 && rl < 0 && g_w[2].mag < 7 && g_w[2].res > 0) {
@@ -5205,6 +5205,42 @@ static void rv_parts(const Xf *g, float swing, float spin, float ham, int loaded
     (void)spin; (void)loaded; (void)BR;
 #endif
 }
+/* Mao esquerda na recarga do revolver (animacao de referencia em video): chega no tambor e segura enquanto ele abre,
+   empurra a haste (ejeta), SOLTA e sai da tela pegando cartuchos, volta com eles, carrega um a um (toquinhos nos
+   instantes dos sons) e empurra o tambor para fechar antes de voltar a apoiar a arma. Curva suave (Hermite) por
+   pontos no espaco da arma; rl = 0..1 da recarga. */
+static V3 rv_lhand(void)
+{
+    const V3 REST = v3(-0.026f, -0.086f, 0.034f);
+    if (rl < 0.0f) return REST;
+    static const struct { float t; V3 p; } K[] = {
+        { 0.00f, { -0.026f, -0.086f,  0.034f } },   /* apoiando */
+        { 0.09f, { -0.040f, -0.060f,  0.022f } },   /* sobe ate o tambor */
+        { 0.18f, { -0.062f, -0.012f, -0.006f } },   /* segura o tambor que abre */
+        { 0.26f, { -0.076f, -0.020f, -0.006f } },   /* empurra a haste: ejeta */
+        { 0.31f, { -0.095f, -0.110f,  0.045f } },   /* solta e desce */
+        { 0.37f, { -0.170f, -0.220f,  0.100f } },   /* fora da tela, pega os cartuchos */
+        { 0.42f, { -0.150f, -0.190f,  0.085f } },
+        { 0.48f, { -0.080f, -0.070f,  0.030f } },   /* volta com eles */
+        { 0.52f, { -0.062f, -0.006f,  0.004f } },   /* no tambor: comeca a carregar */
+        { 0.90f, { -0.062f, -0.006f,  0.004f } },
+        { 0.95f, { -0.072f, -0.030f,  0.000f } },   /* empurra o tambor para fechar */
+        { 1.00f, { -0.026f, -0.086f,  0.034f } } }; /* volta a apoiar */
+    const int n = (int)(sizeof K / sizeof K[0]);
+    float x = clampf(rl, 0.0f, 1.0f);
+    int i = 1;
+    while (i < n - 1 && x > K[i].t) i++;
+    const float t0 = K[i - 1].t, t1 = K[i].t, h = t1 - t0, u = (x - t0) / h, u2 = u * u, u3 = u2 * u;
+    const V3 a = K[i - 1].p, b = K[i].p;
+    V3 m0 = i >= 2 ? vmul(vsub(b, K[i - 2].p), h / (t1 - K[i - 2].t)) : vsub(b, a);
+    V3 m1 = i + 1 < n ? vmul(vsub(K[i + 1].p, a), h / (K[i + 1].t - t0)) : vsub(b, a);
+    V3 p = vadd(vadd(vmul(a, 2 * u3 - 3 * u2 + 1), vmul(m0, u3 - 2 * u2 + u)), vadd(vmul(b, -2 * u3 + 3 * u2), vmul(m1, u3 - u2)));
+    for (int k = 0; k < 6; k++) {                                 /* toquinho a cada cartucho que entra (0,50 ... 0,90) */
+        float d = (rl - (0.50f + 0.08f * k)) / 0.018f;
+        p.y -= 0.010f * expf(-d * d);
+    }
+    return p;
+}
 static void draw_rev(const Xf *g)
 {
     const V3 SL = hex3(0x2b2d31), GL = hex3(0x16171a);
@@ -5216,13 +5252,13 @@ static void draw_rev(const Xf *g)
     if (rl >= 0) {                                                /* recarga: esvazia ao ejetar e enche 1 a 1 */
         if (rl < 0.30f) shown = g_w[5].mag;
         else if (rl < 0.50f) shown = 0;
-        else { shown = (int)floorf((rl - 0.50f) / 0.07f) + 1; if (shown > rvFinal) shown = rvFinal; }
+        else { shown = (int)floorf((rl - 0.50f) / 0.08f) + 1; if (shown > rvFinal) shown = rvFinal; }
     }
     rv_parts(g, gp_cyl, spin, ham, shown);
     if (g_nohands) return;
     gl_box(g, v3(0.0f, -0.060f, 0.058f), v3(0.030f, 0.038f, 0.030f), GL, 0);           /* mao direita na empunhadura */
     gl_limb(g, v3(0.02f, -0.074f, 0.086f), v3(0.20f, -0.30f, 0.56f), 0.075f, 0.075f, SL);
-    V3 lh = vlerp(v3(-0.026f, -0.086f, 0.034f), v3(-0.062f, -0.012f, -0.006f), gp_lhk);   /* esquerda apoia; na recarga segura o tambor */
+    V3 lh = rv_lhand();                                           /* esquerda apoia; na recarga: ver rv_lhand() */
     gl_box(g, lh, v3(0.030f, 0.034f, 0.040f), GL, 0);
     gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
     muzzle_flash(g, v3(0, 0.0f, RV_MUZZLE_Z_SAFE - 0.006f), 0.06f);

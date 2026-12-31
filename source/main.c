@@ -2537,7 +2537,10 @@ static float gp_x, gp_y, gp_z, gp_rx, gp_ry, gp_rz, gp_po, gp_magoff, gp_hdl;
 static bool gp_magvis = true;
 static float gp_lhk;
 /* ANACONDA (revolver) */
-static float gp_cyl;                                   /* 0..1: abertura do tambor (abre para a esquerda) */
+static float gp_cyl_y, gp_cyl_z;
+static float gp_ham_x, gp_ham_y, gp_ham_z, gp_ham_anim;
+static float gp_lhand_x, gp_lhand_y, gp_lhand_z, gp_rhand_x, gp_rhand_y, gp_rhand_z;
+static float gp_larm_x, gp_larm_y, gp_larm_z, gp_rarm_x, gp_rarm_y, gp_rarm_z;
 static float rvT = 9.0f; static int rvIdx, rvFinal;    /* tempo desde o tiro; tiros dados (gira o tambor); cartuchos apos a recarga */
 
 static void weapons_reset(void)
@@ -2549,6 +2552,10 @@ static void weapons_reset(void)
     mS = 0; mdn = 0; lvT = -1.0f; mLd = mFin = false;
     W = 4; kT = -1; rl = -1; sS = 0; sT = sU = 0; pT = 9.0f; sgR = sgdn = 0; sLd = sFin = pLk = false;
     swT = -1; sw = 0; fcd = 0; rec = kick = adsT = 0; g_ads = false; g_flash = 0; gp_magvis = true; gp_magoff = 0;
+    gp_cyl_y = gp_cyl_z = gp_ham_x = gp_ham_y = gp_ham_z = gp_ham_anim = 0.0f;
+    gp_lhand_x = gp_lhand_y = gp_lhand_z = gp_rhand_x = gp_rhand_y = gp_rhand_z = 0.0f;
+    gp_larm_x = -0.194f; gp_larm_y = -0.214f; gp_larm_z = 0.276f;
+    gp_rarm_x = 0.180f; gp_rarm_y = -0.226f; gp_rarm_z = 0.474f;
 }
 
 static void do_reload(void)
@@ -2560,7 +2567,7 @@ static void do_reload(void)
         if (rl < 0 && g_w[4].mag < 8 && g_w[4].res > 0) { tac = g_w[4].mag > 0; rlD = tac ? 2.2f : 2.8f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.8f, 0, TAG_CLIP); }
     } else if (W == 5) {
         if (rl < 0 && g_w[5].mag < 6 && g_w[5].res > 0) {
-            tac = g_w[5].mag > 0; rlD = 4.0f; rl = 0; snd_stop_tag(TAG_CLIP);
+            tac = g_w[5].mag > 0; rlD = 3.766667f; rl = 0; snd_stop_tag(TAG_CLIP);
             rvFinal = g_w[5].mag + (int)minf_((float)(6 - g_w[5].mag), (float)g_w[5].res);
         }
     } else if (W == 2 && mS == 0 && lvT < 0 && rl < 0 && g_w[2].mag < 7 && g_w[2].res > 0) {
@@ -2990,6 +2997,50 @@ static void shotgun_update(float dt)
     else gp_po = 0.0f;
 }
 
+typedef struct {
+    float t, y, z, gun_rx, cyl_y, cyl_z, ham_x, ham_y, ham_z, ham_rx;
+    float left_x, left_y, left_z, right_x, right_y, right_z;
+    float left_dx, left_dy, left_dz, right_dx, right_dy, right_dz;
+} RevReloadKey;
+/* Transformacoes do GLTF relativas a pose final; escala de posicao 1:16. */
+static const RevReloadKey RV_RELOAD_KEYS[] = {
+    {0.0000f, 0.001221f, 0.008122f, -0.108911f, -0.007253f, -0.003427f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, -0.003991f, 0.018343f, -0.022522f, 0.012234f, -0.000680f, -0.000034f, -0.288468f, -0.189613f, 0.201100f, 0.172008f, -0.232850f, 0.473652f},
+    {0.1327f, 0.001221f, 0.008122f, -0.108911f, -0.007253f, -0.002372f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, 0.007467f, 0.026324f, -0.028626f, 0.012234f, -0.000680f, -0.000034f, -0.225830f, -0.282656f, 0.169454f, 0.172008f, -0.232850f, 0.473652f},
+    {0.2655f, 0.001221f, 0.008122f, -0.108911f, -0.023078f, 0.023655f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, -0.034194f, 0.014190f, -0.006451f, 0.012234f, -0.000680f, -0.000034f, -0.225830f, -0.282656f, 0.169454f, 0.172008f, -0.232850f, 0.473652f},
+    {0.3982f, 0.001221f, 0.008122f, -0.108911f, -0.023078f, 0.023655f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, -0.087391f, -0.011761f, 0.022170f, 0.012234f, -0.000680f, -0.000034f, -0.323949f, 0.094207f, 0.213986f, 0.172008f, -0.232850f, 0.473652f},
+    {0.5310f, 0.001221f, 0.008122f, -0.108911f, -0.023078f, 0.023655f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, -0.050538f, -0.007724f, -0.009506f, 0.012234f, -0.000680f, -0.000034f, -0.176996f, -0.200252f, 0.296951f, 0.172008f, -0.232850f, 0.473652f},
+    {0.5929f, 0.001221f, 0.008122f, -0.108911f, -0.023886f, 0.023838f, -0.002004f, -0.001815f, -0.001336f, -0.003701f, -0.080814f, -0.035197f, -0.019776f, 0.012018f, -0.000783f, -0.000039f, -0.139240f, -0.126843f, 0.352323f, 0.172135f, -0.236762f, 0.471662f},
+    {0.6637f, -0.030891f, 0.010937f, 0.585178f, -0.007699f, 0.041861f, -0.001956f, 0.075271f, 0.007970f, 0.631190f, -0.079396f, -0.031267f, -0.008273f, -0.000335f, -0.006695f, -0.000341f, -0.143831f, -0.127552f, 0.350216f, 0.273446f, -0.218720f, 0.430744f},
+    {0.7257f, -0.031123f, 0.011103f, 0.678706f, -0.007220f, 0.048180f, -0.001838f, 0.095348f, 0.007923f, 0.785993f, -0.073152f, -0.025628f, 0.008234f, -0.004032f, -0.008171f, -0.000416f, -0.163619f, -0.130956f, 0.340128f, 0.295203f, -0.158024f, 0.442759f},
+    {0.7965f, 0.013192f, -0.009266f, -0.389624f, -0.020240f, -0.012174f, -0.000000f, -0.036332f, 0.012152f, -0.325405f, -0.056517f, -0.021154f, 0.021330f, 0.007756f, 0.000302f, 0.000015f, -0.212244f, -0.142130f, 0.307180f, 0.099069f, -0.275791f, 0.471462f},
+    {0.8584f, 0.000001f, 0.000003f, -0.010626f, -0.000001f, -0.000400f, 0.000000f, 0.000000f, -0.000261f, 0.000000f, -0.012143f, -0.023883f, 0.015585f, 0.002254f, 0.000088f, 0.000005f, -0.134750f, -0.273959f, 0.257676f, 0.174079f, -0.256897f, 0.460274f},
+    {0.9292f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, -0.194000f, -0.214000f, 0.276000f, 0.180000f, -0.226000f, 0.474000f},
+    {1.0000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, -0.194000f, -0.214000f, 0.276000f, 0.180000f, -0.226000f, 0.474000f}
+};
+
+static RevReloadKey rev_reload_pose(float t)
+{
+    int n = (int)(sizeof RV_RELOAD_KEYS / sizeof RV_RELOAD_KEYS[0]);
+    if (t <= RV_RELOAD_KEYS[0].t) return RV_RELOAD_KEYS[0];
+    for (int i = 1; i < n; i++) if (t <= RV_RELOAD_KEYS[i].t) {
+        const RevReloadKey *a = &RV_RELOAD_KEYS[i - 1], *b = &RV_RELOAD_KEYS[i];
+        float u = (t - a->t) / (b->t - a->t);
+        RevReloadKey p = *a;
+        p.t = t;
+        p.y = lerpf(a->y, b->y, u); p.z = lerpf(a->z, b->z, u);
+        p.gun_rx = lerpf(a->gun_rx, b->gun_rx, u);
+        p.cyl_y = lerpf(a->cyl_y, b->cyl_y, u); p.cyl_z = lerpf(a->cyl_z, b->cyl_z, u);
+        p.ham_x = lerpf(a->ham_x, b->ham_x, u); p.ham_y = lerpf(a->ham_y, b->ham_y, u); p.ham_z = lerpf(a->ham_z, b->ham_z, u);
+        p.ham_rx = lerpf(a->ham_rx, b->ham_rx, u);
+        p.left_x = lerpf(a->left_x, b->left_x, u); p.left_y = lerpf(a->left_y, b->left_y, u); p.left_z = lerpf(a->left_z, b->left_z, u);
+        p.right_x = lerpf(a->right_x, b->right_x, u); p.right_y = lerpf(a->right_y, b->right_y, u); p.right_z = lerpf(a->right_z, b->right_z, u);
+        p.left_dx = lerpf(a->left_dx, b->left_dx, u); p.left_dy = lerpf(a->left_dy, b->left_dy, u); p.left_dz = lerpf(a->left_dz, b->left_dz, u);
+        p.right_dx = lerpf(a->right_dx, b->right_dx, u); p.right_dy = lerpf(a->right_dy, b->right_dy, u); p.right_dz = lerpf(a->right_dz, b->right_dz, u);
+        return p;
+    }
+    return RV_RELOAD_KEYS[n - 1];
+}
+
 /* pose da arma: balanco, respiracao, coice, mira, recarga, troca */
 static void gun_pose(float dt)
 {
@@ -3027,19 +3078,28 @@ static void gun_pose(float dt)
         gp_y = -0.125f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
         gp_z = -0.34f - a * 0.02f + 0.03f * dd + ku * 0.045f;
         gp_rx = ku * 0.20f + 0.45f * dd + brth * 0.004f; gp_ry = -0.10f * dd; gp_rz = 0.20f * dd;
-    } else if (W == 5) {                                   /* ANACONDA: tambor abre para a esquerda, cano sobe ao ejetar */
-        float dd = 0, ku = rec, up = 0; gp_cyl = 0;
+    } else if (W == 5) {                                   /* ANACONDA: pose da animacao GLTF durante a recarga */
+        float ku = rec, animY = 0, animZ = 0, animRx = 0;
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
         if (rl >= 0) {
-            dd = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.90f) / 0.10f));
-            gp_cyl = smooth01((rl - 0.10f) / 0.12f) * (1.0f - smooth01((rl - 0.90f) / 0.08f));
-            gp_lhk = smooth01((rl - 0.06f) / 0.10f) * (1.0f - smooth01((rl - 0.92f) / 0.06f));
-            up = smooth01((rl - 0.22f) / 0.08f) * (1.0f - smooth01((rl - 0.44f) / 0.08f));
+            RevReloadKey p = rev_reload_pose(rl);
+            animY = p.y; animZ = p.z; animRx = p.gun_rx;
+            gp_cyl_y = p.cyl_y; gp_cyl_z = p.cyl_z;
+            gp_ham_x = p.ham_x; gp_ham_y = p.ham_y; gp_ham_z = p.ham_z; gp_ham_anim = p.ham_rx;
+            gp_lhand_x = p.left_x; gp_lhand_y = p.left_y; gp_lhand_z = p.left_z;
+            gp_rhand_x = p.right_x; gp_rhand_y = p.right_y; gp_rhand_z = p.right_z;
+            gp_larm_x = p.left_dx; gp_larm_y = p.left_dy; gp_larm_z = p.left_dz;
+            gp_rarm_x = p.right_dx; gp_rarm_y = p.right_dy; gp_rarm_z = p.right_dz;
+        } else {
+            gp_cyl_y = gp_cyl_z = gp_ham_x = gp_ham_y = gp_ham_z = gp_ham_anim = 0.0f;
+            gp_lhand_x = gp_lhand_y = gp_lhand_z = gp_rhand_x = gp_rhand_y = gp_rhand_z = 0.0f;
+            gp_larm_x = -0.194f; gp_larm_y = -0.214f; gp_larm_z = 0.276f;
+            gp_rarm_x = 0.180f; gp_rarm_y = -0.226f; gp_rarm_z = 0.474f;
         }
-        gp_x = (0.115f - 0.04f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
-        gp_y = -0.115f + a * (0.115f - 0.018f) + 0.03f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.014f + brth * 0.003f;
-        gp_z = -0.34f - a * 0.02f + 0.02f * dd + ku * 0.05f;
-        gp_rx = ku * 0.26f + 0.25f * dd + 0.65f * up + brth * 0.004f; gp_ry = -0.12f * dd; gp_rz = 0.35f * dd;
+        gp_x = (0.115f + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
+        gp_y = -0.115f + a * (0.115f - 0.018f) - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.014f + brth * 0.003f + animY;
+        gp_z = -0.34f - a * 0.02f + ku * 0.05f + animZ;
+        gp_rx = ku * 0.26f + animRx + brth * 0.004f; gp_ry = 0.0f; gp_rz = 0.0f;
     } else if (W == 2) {
         float dn = mdn, lv = m87_lever();
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
@@ -5178,14 +5238,15 @@ static void draw_m1911(const Xf *g)
 #else
 # define RV_MUZZLE_Z_SAFE RV_MUZZLE_Z
 #endif
-static void rv_parts(const Xf *g, float swing, float spin, float ham, int loaded)
+static void rv_parts(const Xf *g, float spin, float ham, int loaded,
+                     float cyl_y, float cyl_z, float ham_x, float ham_y, float ham_z)
 {
     const V3 BR = hex3(0xb8903c);
 #ifdef HAVE_RV
     tm_draw(g, RVB_V, 0, RVB_N, RV_TEXI);
     tm_draw(g, RVG_V, 0, RVG_N, RV_TEXI + 1);
-    Xf c = *g;                                                    /* tambor: abre em torno da grua (esquerda) e gira no proprio eixo */
-    if (swing > 0.001f) { xf_translate(&c, v3(RV_PIV_X, RV_PIV_Y, 0)); xf_rotz(&c, swing * 1.25f); xf_translate(&c, v3(-RV_PIV_X, -RV_PIV_Y, 0)); }
+    Xf c = *g;
+    xf_translate(&c, v3(0, cyl_y, cyl_z));
     xf_translate(&c, v3(0, RV_CAX_Y, 0)); xf_rotz(&c, spin); xf_translate(&c, v3(0, -RV_CAX_Y, 0));
     tm_draw(&c, RVC_V, 0, RVC_N, RV_TEXI);
     for (int k = 0; k < loaded && k < 6; k++) {                   /* culotes dos cartuchos nas camaras */
@@ -5193,6 +5254,7 @@ static void rv_parts(const Xf *g, float swing, float spin, float ham, int loaded
         gl_cylz(&c, v3(-RV_RING * sinf(a), RV_CAX_Y + RV_RING * cosf(a), RV_CZ1 + 0.0006f), 0.0036f, 0.0012f, BR, 8, 0);
     }
     Xf h = *g;                                                    /* cao: gira em torno do pino */
+    xf_translate(&h, v3(ham_x, ham_y, ham_z));
     xf_translate(&h, v3(0, RV_HAM_Y, RV_HAM_Z)); xf_rotx(&h, ham); xf_translate(&h, v3(0, -RV_HAM_Y, -RV_HAM_Z));
     tm_draw(&h, RVH_V, 0, RVH_N, RV_TEXI);
 #else
@@ -5200,8 +5262,8 @@ static void rv_parts(const Xf *g, float swing, float spin, float ham, int loaded
     gl_box(g, v3(0, 0.005f, -0.075f), v3(0.009f, 0.011f, 0.080f), M, 0);
     gl_box(g, v3(0, -0.012f, 0.020f), v3(0.012f, 0.032f, 0.045f), M, 0);
     gl_box(g, v3(0, -0.065f, 0.062f), v3(0.014f, 0.045f, 0.027f), D, 0);
-    { Xf c = *g; xf_translate(&c, v3(-0.006f * swing * 4.0f, 0, 0)); gl_box(&c, v3(0, -0.010f, -0.011f), v3(0.014f, 0.016f, 0.022f), M, 0); }
-    { Xf h = *g; xf_translate(&h, v3(0, -0.006f, 0.029f)); xf_rotx(&h, ham); gl_box(&h, v3(0, 0.012f, 0.004f), v3(0.003f, 0.012f, 0.005f), M, 0); }
+    { Xf c = *g; xf_translate(&c, v3(0, cyl_y, cyl_z)); gl_box(&c, v3(0, -0.010f, -0.011f), v3(0.014f, 0.016f, 0.022f), M, 0); }
+    { Xf h = *g; xf_translate(&h, v3(ham_x, ham_y, ham_z)); xf_translate(&h, v3(0, -0.006f, 0.029f)); xf_rotx(&h, ham); gl_box(&h, v3(0, 0.012f, 0.004f), v3(0.003f, 0.012f, 0.005f), M, 0); }
     (void)spin; (void)loaded; (void)BR;
 #endif
 }
@@ -5210,7 +5272,7 @@ static void draw_rev(const Xf *g)
     const V3 SL = hex3(0x2b2d31), GL = hex3(0x16171a);
     g_nearcull = true;
     float rc = smooth01((rvT - 0.14f) / 0.22f);                   /* 0 = cao acabou de cair; 1 = armado de novo */
-    float ham = 0.55f * rc;
+    float ham = rl >= 0.0f ? 0.55f + gp_ham_anim : 0.55f * rc;
     float spin = rvIdx > 0 ? -1.0472f * ((float)(rvIdx % 6) - 1.0f + rc) : 0.0f;
     int shown = g_w[5].mag;
     if (rl >= 0) {                                                /* recarga: esvazia ao ejetar e enche 1 a 1 */
@@ -5218,13 +5280,16 @@ static void draw_rev(const Xf *g)
         else if (rl < 0.50f) shown = 0;
         else { shown = (int)floorf((rl - 0.50f) / 0.07f) + 1; if (shown > rvFinal) shown = rvFinal; }
     }
-    rv_parts(g, gp_cyl, spin, ham, shown);
+    rv_parts(g, spin, ham, shown, gp_cyl_y, gp_cyl_z, gp_ham_x, gp_ham_y, gp_ham_z);
     if (g_nohands) return;
-    gl_box(g, v3(0.0f, -0.060f, 0.058f), v3(0.030f, 0.038f, 0.030f), GL, 0);           /* mao direita na empunhadura */
-    gl_limb(g, v3(0.02f, -0.074f, 0.086f), v3(0.20f, -0.30f, 0.56f), 0.075f, 0.075f, SL);
-    V3 lh = vlerp(v3(-0.026f, -0.086f, 0.034f), v3(-0.062f, -0.012f, -0.006f), gp_lhk);   /* esquerda apoia; na recarga segura o tambor */
+    V3 rh = v3(gp_rhand_x, gp_rhand_y, gp_rhand_z);
+    V3 rs = vadd(v3(0.02f, -0.074f, 0.086f), rh);
+    gl_box(g, vadd(v3(0.0f, -0.060f, 0.058f), rh), v3(0.030f, 0.038f, 0.030f), GL, 0);
+    gl_limb(g, rs, vadd(rs, v3(gp_rarm_x, gp_rarm_y, gp_rarm_z)), 0.075f, 0.075f, SL);
+    V3 lh = vadd(v3(-0.026f, -0.086f, 0.034f), v3(gp_lhand_x, gp_lhand_y, gp_lhand_z));
     gl_box(g, lh, v3(0.030f, 0.034f, 0.040f), GL, 0);
-    gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
+    V3 ls = vadd(lh, v3(0, 0, 0.04f));
+    gl_limb(g, ls, vadd(ls, v3(gp_larm_x, gp_larm_y, gp_larm_z)), 0.075f, 0.075f, SL);
     muzzle_flash(g, v3(0, 0.0f, RV_MUZZLE_Z_SAFE - 0.006f), 0.06f);
 }
 static void draw_wall_rev(MATRIX view)
@@ -5237,7 +5302,7 @@ static void draw_wall_rev(MATRIX view)
     xf_roty(&x, PI_F * 0.5f);                            /* cano para o lado, lado esquerdo da arma para a sala */
     xf_translate(&x, v3(0, 0.045f, 0.015f));
     xf_scale(&x, 1.6f);                                  /* um pouco maior: fica bem visivel na parede */
-    rv_parts(&x, 0.0f, 0.0f, 0.55f, 0);
+    rv_parts(&x, 0.0f, 0.55f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 static void draw_gun(void)

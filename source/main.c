@@ -43,6 +43,13 @@
 #define T3D_BASE_FOV_DEG   90.0f  /* FOV horizontal assumido do tiny3d_Project3D() */
 #define T3D_EYE_Z_SIGN    -1.0f   /*  1: camera olha p/ -Z (estilo OpenGL); -1: olha p/ +Z */
 #define T3D_ROT_SIGN       1.0f   /* sinal dos angulos de MatrixRotationX/Y/Z               */
+/* recarga do revolver (copiada do video, 3,8 s): tempos em segundos, detalhes perto de RVT_G/RVT_L */
+#define RV_RLD     3.8f
+#define RV_T_OPEN  0.82f
+#define RV_T_EJECT 1.85f
+#define RV_T_LOAD  1.98f
+#define RV_T_STEP  0.07f
+#define RV_T_CLOSE 2.88f
 #define T3D_MUL_AB_FIRST   1      /* 1: MatrixMultiply(a,b) aplica 'a' primeiro (vetor-linha) */
 
 #define SCR_W              848.0f /* espaco 2D do tiny3d_Project2D() */
@@ -2560,7 +2567,7 @@ static void do_reload(void)
         if (rl < 0 && g_w[4].mag < 8 && g_w[4].res > 0) { tac = g_w[4].mag > 0; rlD = tac ? 2.2f : 2.8f; rl = 0; snd_stop_tag(TAG_CLIP); snd_play(tac ? SND_AK_T : SND_AK_E, 0.8f, 0, TAG_CLIP); }
     } else if (W == 5) {
         if (rl < 0 && g_w[5].mag < 6 && g_w[5].res > 0) {
-            tac = g_w[5].mag > 0; rlD = 3.4f; rl = 0; snd_stop_tag(TAG_CLIP);
+            tac = g_w[5].mag > 0; rlD = RV_RLD; rl = 0; snd_stop_tag(TAG_CLIP);
             rvFinal = g_w[5].mag + (int)minf_((float)(6 - g_w[5].mag), (float)g_w[5].res);
         }
     } else if (W == 2 && mS == 0 && lvT < 0 && rl < 0 && g_w[2].mag < 7 && g_w[2].res > 0) {
@@ -2991,6 +2998,56 @@ static void shotgun_update(float dt)
 }
 
 /* pose da arma: balanco, respiracao, coice, mira, recarga, troca */
+/* ---- RECARGA DO REVOLVER: copia do video de referencia (3,8 s). Tempos em segundos; rl = t / RV_RLD ----
+   0,0-0,4 parado | 0,4-0,9 mao esquerda sobe ate o tambor e ele ESTALA aberto (esquerda) | 1,0-1,5 mao desce e sai da tela
+   1,6-1,9 volta, toca o tambor (haste: estojos saem) | 2,0-2,4 mao fica embaixo da tela, cartuchos entram um a um
+   2,4-2,8 arma gira (cano sobe, inclina pra esquerda) | 2,85-2,95 TAPA SECA: tambor fecha, arma inclina pra direita
+   3,0-3,5 acomoda | 3,5-3,8 mao esquerda volta a apoiar. A mao direita e o braco direito acompanham a arma. */
+/* curva suave (Hermite monotona: sem "ondinhas" nos trechos parados) por pontos (T[i], P[i]); P = V3 (3 canais) */
+static float rv_ch(V3 v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
+static float rv_tan(const float *T, const V3 *P, int n, int k, int c)
+{
+    if (k <= 0) return (rv_ch(P[1], c) - rv_ch(P[0], c)) / (T[1] - T[0]);
+    if (k >= n - 1) return (rv_ch(P[n - 1], c) - rv_ch(P[n - 2], c)) / (T[n - 1] - T[n - 2]);
+    float dl = (rv_ch(P[k], c) - rv_ch(P[k - 1], c)) / (T[k] - T[k - 1]);
+    float dr = (rv_ch(P[k + 1], c) - rv_ch(P[k], c)) / (T[k + 1] - T[k]);
+    if (dl * dr <= 0.0f) return 0.0f;                              /* trecho parado ou pico: tangente zero */
+    return 2.0f * dl * dr / (dl + dr);
+}
+static V3 rv_herm(const float *T, const V3 *P, int n, float x)
+{
+    if (x <= T[0]) return P[0];
+    if (x >= T[n - 1]) return P[n - 1];
+    int i = 1;
+    while (i < n - 1 && x > T[i]) i++;
+    const float h = T[i] - T[i - 1], u = (x - T[i - 1]) / h, u2 = u * u, u3 = u2 * u;
+    const float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+    float o[3];
+    for (int c = 0; c < 3; c++)
+        o[c] = h00 * rv_ch(P[i - 1], c) + h10 * h * rv_tan(T, P, n, i - 1, c) + h01 * rv_ch(P[i], c) + h11 * h * rv_tan(T, P, n, i, c);
+    return v3(o[0], o[1], o[2]);
+}
+/* arma: (roll, pitch, yaw) e deslocamento (x,y,z) sobre a pose normal. roll>0 = topo pra esquerda; pitch>0 = cano sobe */
+static const float RVT_G[] = { 0.00f, 2.20f, 2.40f, 2.55f, 2.70f, 2.80f, 2.90f, 3.00f, 3.15f, 3.30f, 3.45f, 3.80f };
+static const V3 RVA_G[] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0.30f, 0.22f, -0.05f }, { 0.62f, 0.58f, -0.10f }, { 0.58f, 0.55f, -0.10f }, { 0.10f, 0.08f, 0 },
+                            { -0.42f, 0.04f, 0.05f }, { -0.34f, 0, 0.04f }, { -0.12f, 0, 0 }, { 0.03f, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+static const V3 RVO_G[] = { { 0, 0, 0 }, { 0, 0, 0 }, { -0.010f, -0.005f, 0 }, { -0.040f, -0.025f, 0.010f }, { -0.040f, -0.025f, 0.010f }, { -0.010f, 0.005f, 0 },
+                            { 0.020f, -0.010f, 0 }, { 0.020f, -0.010f, 0 }, { 0.005f, -0.003f, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+/* mao esquerda (espaco da arma) */
+static const float RVT_L[] = { 0.00f, 0.30f, 0.55f, 0.85f, 1.00f, 1.10f, 1.25f, 1.50f, 1.65f, 1.80f, 1.92f, 2.05f, 2.85f, 3.10f, 3.35f, 3.60f, 3.80f };
+static const V3 RVP_L[] = {
+    { -0.026f, -0.086f,  0.034f }, { -0.026f, -0.086f,  0.034f },   /* apoiando */
+    { -0.040f, -0.060f,  0.022f },                                   /* sobe */
+    { -0.062f, -0.012f, -0.006f },                                   /* no tambor: ele abre */
+    { -0.074f, -0.018f, -0.006f },                                   /* solta */
+    { -0.095f, -0.110f,  0.045f },
+    { -0.170f, -0.220f,  0.100f }, { -0.150f, -0.190f,  0.085f },   /* fora da tela */
+    { -0.080f, -0.070f,  0.030f },                                   /* volta */
+    { -0.062f, -0.008f,  0.002f },                                   /* toca o tambor: estojos saem */
+    { -0.062f, -0.030f,  0.004f },
+    { -0.058f, -0.105f,  0.020f }, { -0.058f, -0.105f,  0.020f },   /* embaixo da tela: cartuchos entram */
+    { -0.060f, -0.095f,  0.025f }, { -0.045f, -0.090f,  0.034f }, { -0.030f, -0.088f,  0.034f },
+    { -0.026f, -0.086f,  0.034f } };
 static void gun_pose(float dt)
 {
     (void)dt;
@@ -3027,19 +3084,20 @@ static void gun_pose(float dt)
         gp_y = -0.125f + a * 0.125f + 0.035f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.010f + brth * 0.003f;
         gp_z = -0.34f - a * 0.02f + 0.03f * dd + ku * 0.045f;
         gp_rx = ku * 0.20f + 0.45f * dd + brth * 0.004f; gp_ry = -0.10f * dd; gp_rz = 0.20f * dd;
-    } else if (W == 5) {                                   /* ANACONDA: tambor abre para a esquerda, cano sobe ao ejetar */
-        float dd = 0, ku = rec, up = 0; gp_cyl = 0;
+    } else if (W == 5) {                                   /* ANACONDA: recarga copiada do video (ver RVT_G / RVT_L) */
+        float ku = rec; gp_cyl = 0;
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
+        V3 ang = v3(0, 0, 0), off = v3(0, 0, 0);
         if (rl >= 0) {
-            dd = smooth01(rl / 0.12f) * (1.0f - smooth01((rl - 0.90f) / 0.10f));
-            gp_cyl = smooth01((rl - 0.10f) / 0.12f) * (1.0f - smooth01((rl - 0.90f) / 0.08f));
-            gp_lhk = smooth01((rl - 0.06f) / 0.10f) * (1.0f - smooth01((rl - 0.92f) / 0.06f));
-            up = smooth01((rl - 0.22f) / 0.08f) * (1.0f - smooth01((rl - 0.44f) / 0.08f));
+            float t = rl * RV_RLD;
+            gp_cyl = smooth01((t - (RV_T_OPEN - 0.04f)) / 0.14f) * (1.0f - smooth01((t - (RV_T_CLOSE - 0.04f)) / 0.10f));   /* estala aberto / tapa seca fecha */
+            ang = rv_herm(RVT_G, RVA_G, (int)(sizeof RVT_G / sizeof RVT_G[0]), t);
+            off = rv_herm(RVT_G, RVO_G, (int)(sizeof RVT_G / sizeof RVT_G[0]), t);
         }
-        gp_x = (0.115f - 0.04f * dd + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
-        gp_y = -0.115f + a * (0.115f - 0.018f) + 0.03f * dd - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.014f + brth * 0.003f;
-        gp_z = -0.34f - a * 0.02f + 0.02f * dd + ku * 0.05f;
-        gp_rx = ku * 0.26f + 0.25f * dd + 0.65f * up + brth * 0.004f; gp_ry = -0.12f * dd; gp_rz = 0.35f * dd;
+        gp_x = (0.115f + off.x + cosf(bob * 0.5f) * 0.01f * mvN) * (1 - a);
+        gp_y = -0.115f + a * (0.115f - 0.018f) + off.y - fabsf(sinf(bob)) * 0.012f * mvN * (1 - a) + ku * 0.014f + brth * 0.003f;
+        gp_z = -0.34f - a * 0.02f + off.z + ku * 0.05f;
+        gp_rx = ku * 0.26f + ang.y + brth * 0.004f; gp_ry = ang.z; gp_rz = ang.x;
     } else if (W == 2) {
         float dn = mdn, lv = m87_lever();
         gp_magoff = 0; gp_magvis = true; gp_hdl = 0; gp_lhk = 0;
@@ -3308,7 +3366,9 @@ static void update_play(float dt, const Input *in)
         if (rl >= 1.0f) { int n = (int)minf_((float)(8 - g_w[4].mag), (float)g_w[4].res); g_w[4].mag += n; g_w[4].res -= n; rl = -1; snd_stop_tag(TAG_CLIP); }
     }
     if (rl >= 0 && W == 5) {                       /* recarga do revolver: abre, ejeta, carrega 1 a 1, fecha */
-        static const float ev[9]  = { 0.10f, 0.30f, 0.50f, 0.58f, 0.66f, 0.74f, 0.82f, 0.90f, 0.94f };
+        static const float ev[9]  = { RV_T_OPEN / RV_RLD, RV_T_EJECT / RV_RLD, (RV_T_LOAD + 0 * RV_T_STEP) / RV_RLD, (RV_T_LOAD + 1 * RV_T_STEP) / RV_RLD,
+                                      (RV_T_LOAD + 2 * RV_T_STEP) / RV_RLD, (RV_T_LOAD + 3 * RV_T_STEP) / RV_RLD, (RV_T_LOAD + 4 * RV_T_STEP) / RV_RLD,
+                                      (RV_T_LOAD + 5 * RV_T_STEP) / RV_RLD, RV_T_CLOSE / RV_RLD };
         static const int   snd[9] = { SND_CLICK, SND_SG_SHELL, SND_SG_INS, SND_SG_INS, SND_SG_INS, SND_SG_INS, SND_SG_INS, SND_SG_INS, SND_CLICK };
         float old = rl; rl += dt / rlD;
         for (int i = 0; i < 9; i++) if (old < ev[i] && rl >= ev[i]) {
@@ -5205,38 +5265,14 @@ static void rv_parts(const Xf *g, float swing, float spin, float ham, int loaded
     (void)spin; (void)loaded; (void)BR;
 #endif
 }
-/* Mao esquerda na recarga do revolver (animacao de referencia em video): chega no tambor e segura enquanto ele abre,
-   empurra a haste (ejeta), SOLTA e sai da tela pegando cartuchos, volta com eles, carrega um a um (toquinhos nos
-   instantes dos sons) e empurra o tambor para fechar antes de voltar a apoiar a arma. Curva suave (Hermite) por
-   pontos no espaco da arma; rl = 0..1 da recarga. */
+/* Mao esquerda na recarga do revolver: curva RVP_L (copiada do video) + um toquinho a cada cartucho que entra. */
 static V3 rv_lhand(void)
 {
-    const V3 REST = v3(-0.026f, -0.086f, 0.034f);
-    if (rl < 0.0f) return REST;
-    static const struct { float t; V3 p; } K[] = {
-        { 0.00f, { -0.026f, -0.086f,  0.034f } },   /* apoiando */
-        { 0.09f, { -0.040f, -0.060f,  0.022f } },   /* sobe ate o tambor */
-        { 0.18f, { -0.062f, -0.012f, -0.006f } },   /* segura o tambor que abre */
-        { 0.26f, { -0.076f, -0.020f, -0.006f } },   /* empurra a haste: ejeta */
-        { 0.31f, { -0.095f, -0.110f,  0.045f } },   /* solta e desce */
-        { 0.37f, { -0.170f, -0.220f,  0.100f } },   /* fora da tela, pega os cartuchos */
-        { 0.42f, { -0.150f, -0.190f,  0.085f } },
-        { 0.48f, { -0.080f, -0.070f,  0.030f } },   /* volta com eles */
-        { 0.52f, { -0.062f, -0.006f,  0.004f } },   /* no tambor: comeca a carregar */
-        { 0.90f, { -0.062f, -0.006f,  0.004f } },
-        { 0.95f, { -0.072f, -0.030f,  0.000f } },   /* empurra o tambor para fechar */
-        { 1.00f, { -0.026f, -0.086f,  0.034f } } }; /* volta a apoiar */
-    const int n = (int)(sizeof K / sizeof K[0]);
-    float x = clampf(rl, 0.0f, 1.0f);
-    int i = 1;
-    while (i < n - 1 && x > K[i].t) i++;
-    const float t0 = K[i - 1].t, t1 = K[i].t, h = t1 - t0, u = (x - t0) / h, u2 = u * u, u3 = u2 * u;
-    const V3 a = K[i - 1].p, b = K[i].p;
-    V3 m0 = i >= 2 ? vmul(vsub(b, K[i - 2].p), h / (t1 - K[i - 2].t)) : vsub(b, a);
-    V3 m1 = i + 1 < n ? vmul(vsub(K[i + 1].p, a), h / (K[i + 1].t - t0)) : vsub(b, a);
-    V3 p = vadd(vadd(vmul(a, 2 * u3 - 3 * u2 + 1), vmul(m0, u3 - 2 * u2 + u)), vadd(vmul(b, -2 * u3 + 3 * u2), vmul(m1, u3 - u2)));
-    for (int k = 0; k < 6; k++) {                                 /* toquinho a cada cartucho que entra (0,50 ... 0,90) */
-        float d = (rl - (0.50f + 0.08f * k)) / 0.018f;
+    if (rl < 0.0f) return RVP_L[0];
+    float t = rl * RV_RLD;
+    V3 p = rv_herm(RVT_L, RVP_L, (int)(sizeof RVT_L / sizeof RVT_L[0]), t);
+    for (int k = 0; k < 6; k++) {
+        float d = (t - (RV_T_LOAD + RV_T_STEP * k)) / 0.02f;
         p.y -= 0.010f * expf(-d * d);
     }
     return p;
@@ -5250,15 +5286,16 @@ static void draw_rev(const Xf *g)
     float spin = rvIdx > 0 ? -1.0472f * ((float)(rvIdx % 6) - 1.0f + rc) : 0.0f;
     int shown = g_w[5].mag;
     if (rl >= 0) {                                                /* recarga: esvazia ao ejetar e enche 1 a 1 */
-        if (rl < 0.30f) shown = g_w[5].mag;
-        else if (rl < 0.50f) shown = 0;
-        else { shown = (int)floorf((rl - 0.50f) / 0.08f) + 1; if (shown > rvFinal) shown = rvFinal; }
+        float t = rl * RV_RLD;
+        if (t < RV_T_EJECT) shown = g_w[5].mag;
+        else if (t < RV_T_LOAD) shown = 0;
+        else { shown = (int)floorf((t - RV_T_LOAD) / RV_T_STEP) + 1; if (shown > rvFinal) shown = rvFinal; }
     }
     rv_parts(g, gp_cyl, spin, ham, shown);
     if (g_nohands) return;
     gl_box(g, v3(0.0f, -0.060f, 0.058f), v3(0.030f, 0.038f, 0.030f), GL, 0);           /* mao direita na empunhadura */
     gl_limb(g, v3(0.02f, -0.074f, 0.086f), v3(0.20f, -0.30f, 0.56f), 0.075f, 0.075f, SL);
-    V3 lh = rv_lhand();                                           /* esquerda apoia; na recarga: ver rv_lhand() */
+    V3 lh = rv_lhand();                                           /* esquerda apoia; na recarga: curva RVP_L (video) */
     gl_box(g, lh, v3(0.030f, 0.034f, 0.040f), GL, 0);
     gl_limb(g, vadd(lh, v3(0, 0, 0.04f)), v3(-0.22f, -0.30f, 0.35f), 0.075f, 0.075f, SL);
     muzzle_flash(g, v3(0, 0.0f, RV_MUZZLE_Z_SAFE - 0.006f), 0.06f);
